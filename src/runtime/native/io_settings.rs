@@ -23,7 +23,15 @@
 //! options when they are bound.
 //!
 //! The ring is fixed when a thread builds its runtime: compio registers it with the kernel then,
-//! and a provided buffer ring cannot be resized. The ring is registered for incremental
+//! and a provided buffer ring cannot be resized. On Linux each serving thread creates, registers
+//! and drives its `io_uring` alone, so the ring is set up with `IORING_SETUP_SINGLE_ISSUER`,
+//! `IORING_SETUP_DEFER_TASKRUN` and `IORING_SETUP_TASKRUN_FLAG`: completion `task_work` runs inside
+//! the thread's next `io_uring_enter` wait instead of interrupting user space per arrival, and
+//! `IORING_SQ_TASKRUN` makes non-blocking submits carry `IORING_ENTER_GETEVENTS` whenever deferred
+//! completions are pending. Kernels before Linux 6.1 step down to `IORING_SETUP_SINGLE_ISSUER`
+//! alone, and kernels before 6.0 (or hosts where `io_uring` itself is blocked) fall back to
+//! compio's default setup rather than dropping an `io_uring`-capable kernel onto `epoll`. The
+//! receive ring is registered for incremental
 //! consumption (`IOU_PBUF_RING_INC`): a receive takes only the bytes it needs from a buffer and
 //! the next continues in it, so many small reads share one buffer. Kernels before Linux 6.12
 //! reject that, and compio's fork then registers the ring consuming whole buffers. The other two are shared handles, like
@@ -341,14 +349,18 @@ impl IoSettings {
         proactor
             .buffer_pool_size(self.recv_ring.buffers)
             .buffer_pool_buffer_len(self.recv_ring.buffer_len.get());
-        // Incremental consumption: a receive fills only the part of a buffer it needs, so small
-        // reads share one buffer. A kernel before 6.12 rejects the flag and compio's fork
-        // registers the ring whole-buffer instead.
         #[cfg(target_os = "linux")]
-        proactor.buffer_pool_flag(
-            u16::try_from(io_uring::types::IOU_PBUF_RING_INC)
-                .expect("`IOU_PBUF_RING_INC` (2) fits `io_uring_buf_reg`'s u16 flags"),
-        );
+        let runtime = {
+            // Incremental consumption: a receive fills only the part of a buffer it needs, so small
+            // reads share one buffer. A kernel before 6.12 rejects the flag and compio's fork
+            // registers the ring whole-buffer instead.
+            proactor.buffer_pool_flag(
+                u16::try_from(io_uring::types::IOU_PBUF_RING_INC)
+                    .expect("`IOU_PBUF_RING_INC` (2) fits `io_uring_buf_reg`'s u16 flags"),
+            );
+            build_linux_runtime(&proactor)?
+        };
+        #[cfg(not(target_os = "linux"))]
         let runtime = compio::runtime::Runtime::builder()
             .with_proactor(proactor)
             .build()?;
@@ -367,6 +379,65 @@ impl IoSettings {
         }
         Ok(runtime)
     }
+}
+
+/// Which single-thread `io_uring` setup flags an attempt asks the kernel for.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RingFlags {
+    /// Pin `io_uring` submissions and registrations to the creating thread (Linux 6.0+), forcing
+    /// `DriverType::IoUring` so an unknown setup flag reports `EINVAL` instead of letting compio's
+    /// fusion driver fall back to `epoll`.
+    single_issuer: bool,
+    /// Defer completion `task_work` into `io_uring_enter` with `IORING_SQ_TASKRUN` exposed to
+    /// non-blocking submits (Linux 6.1+; requires `single_issuer`).
+    defer_taskrun: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn build_with_step_down<T>(
+    mut attempt: impl FnMut(RingFlags) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    const DEFERRED: RingFlags = RingFlags {
+        single_issuer: true,
+        defer_taskrun: true,
+    };
+    const SINGLE_ISSUER: RingFlags = RingFlags {
+        single_issuer: true,
+        defer_taskrun: false,
+    };
+    const PLAIN: RingFlags = RingFlags {
+        single_issuer: false,
+        defer_taskrun: false,
+    };
+
+    match attempt(DEFERRED) {
+        Ok(built) => Ok(built),
+        Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+            attempt(SINGLE_ISSUER).or_else(|_| attempt(PLAIN))
+        }
+        Err(_) => attempt(PLAIN),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build_linux_runtime(
+    base: &compio::driver::ProactorBuilder,
+) -> std::io::Result<executor_core::compio::Runtime> {
+    build_with_step_down(|flags| {
+        let mut proactor = base.clone();
+        if flags.single_issuer {
+            proactor
+                .driver_type(compio::driver::DriverType::IoUring)
+                .single_issuer(true);
+            if flags.defer_taskrun {
+                proactor.defer_taskrun(true).taskrun_flag(true);
+            }
+        }
+        compio::runtime::Runtime::builder()
+            .with_proactor(proactor)
+            .build()
+    })
 }
 
 impl Extractor for IoSettings {
@@ -637,5 +708,161 @@ mod tests {
             ring_polling(None),
             skyzen_core::busy_poll::NapiPolling::default()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn step_down_preserves_io_uring_across_older_kernels_and_falls_back_on_seccomp() {
+        use super::{build_with_step_down, RingFlags};
+
+        let deferred = RingFlags {
+            single_issuer: true,
+            defer_taskrun: true,
+        };
+        let single = RingFlags {
+            single_issuer: true,
+            defer_taskrun: false,
+        };
+        let plain = RingFlags {
+            single_issuer: false,
+            defer_taskrun: false,
+        };
+
+        let mut calls = Vec::new();
+        assert_eq!(
+            build_with_step_down(|flags| {
+                calls.push(flags);
+                Ok(flags)
+            })
+            .unwrap(),
+            deferred
+        );
+        assert_eq!(calls, [deferred]);
+
+        calls.clear();
+        assert_eq!(
+            build_with_step_down(|flags| {
+                calls.push(flags);
+                if flags.defer_taskrun {
+                    Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+                } else {
+                    Ok(flags)
+                }
+            })
+            .unwrap(),
+            single
+        );
+        assert_eq!(calls, [deferred, single]);
+
+        calls.clear();
+        assert_eq!(
+            build_with_step_down(|flags| {
+                calls.push(flags);
+                if flags.single_issuer {
+                    Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+                } else {
+                    Ok(flags)
+                }
+            })
+            .unwrap(),
+            plain
+        );
+        assert_eq!(calls, [deferred, single, plain]);
+
+        calls.clear();
+        assert_eq!(
+            build_with_step_down(|flags| {
+                calls.push(flags);
+                if flags.single_issuer {
+                    Err(std::io::Error::from_raw_os_error(libc::EPERM))
+                } else {
+                    Ok(flags)
+                }
+            })
+            .unwrap(),
+            plain
+        );
+        assert_eq!(calls, [deferred, plain]);
+    }
+
+    /// A `SINGLE_ISSUER` ring rejects registrations from any thread other than its creator with
+    /// `EEXIST` (`io_uring/register.c`), while the creating thread reaches the opcode itself
+    /// (`ENXIO` when no buffers are registered).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_serving_runtime_enables_single_issuer_on_its_ring() {
+        use std::os::fd::AsRawFd as _;
+
+        // `IORING_UNREGISTER_BUFFERS` in `include/uapi/linux/io_uring.h`.
+        const IORING_UNREGISTER_BUFFERS: libc::c_uint = 1;
+
+        fn unregister_buffers_errno(fd: libc::c_int) -> Option<i32> {
+            // SAFETY: `IORING_UNREGISTER_BUFFERS` takes a null `arg` and `nr_args = 0` and
+            // mutates nothing when no buffers are registered on `fd`.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_io_uring_register,
+                    fd,
+                    IORING_UNREGISTER_BUFFERS,
+                    core::ptr::null::<libc::c_void>(),
+                    0_u32,
+                )
+            };
+            (rc < 0).then(|| std::io::Error::last_os_error().raw_os_error().unwrap())
+        }
+
+        let options = IoOptions::default();
+        let settings =
+            super::IoSettings::new(options.driver(), options.recv_ring(NonZeroUsize::MIN), None);
+        let runtime = settings.runtime().expect("a runtime");
+        assert_eq!(runtime.driver_type(), compio::driver::DriverType::IoUring);
+
+        let fd = runtime.as_raw_fd();
+        assert_eq!(unregister_buffers_errno(fd), Some(libc::ENXIO));
+        let other_thread = std::thread::scope(|s| s.spawn(|| unregister_buffers_errno(fd)).join())
+            .expect("probe thread");
+        assert_eq!(other_thread, Some(libc::EEXIST));
+    }
+
+    /// Under `DEFER_TASKRUN` + `TASKRUN_FLAG`, a cross-thread waker (`need_wait = false`) still
+    /// flushes pending socket completions instead of starving them behind non-`GETEVENTS` submits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cross_thread_wakeups_do_not_starve_deferred_socket_completions() {
+        use std::io::Write as _;
+
+        use http_kit_io::{FromStd as _, Listener as _, Read as _};
+
+        let options = IoOptions::default();
+        let settings = super::IoSettings::new(
+            options.driver(),
+            options.recv_ring(NonZeroUsize::new(8).unwrap()),
+            None,
+        );
+        let runtime = settings.runtime().expect("a runtime");
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = std_listener.local_addr().expect("addr");
+        let (tx, rx) = async_channel::bounded::<&'static str>(4);
+
+        let client = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+            for _ in 0..4 {
+                tx.send_blocking("wake").expect("wake");
+            }
+            stream.write_all(b"pong").expect("write");
+        });
+
+        runtime.block_on(async {
+            let io = http_kit_io::compio::Compio::default();
+            let listener = io.tcp_listener(std_listener).expect("listener");
+            let (accepted, first_wake) =
+                futures_util::future::join(listener.accept(), rx.recv()).await;
+            let (mut stream, _) = accepted.expect("accept");
+            assert_eq!(first_wake.unwrap(), "wake");
+            let http_kit_io::BufResult(res, buf) = stream.read(vec![0_u8; 4]).await;
+            assert_eq!(res.expect("read"), 4);
+            assert_eq!(&buf, b"pong");
+        });
+        client.join().expect("client thread");
     }
 }
