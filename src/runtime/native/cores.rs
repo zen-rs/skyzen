@@ -1228,10 +1228,25 @@ mod tests {
     }
 
     fn assert_spread(addr: std::net::SocketAddr, server: HttpServer, serving: Serving) {
+        const CLIENTS: usize = 4;
+
         let count = if server == HttpServer::H1 { 128 } else { 48 };
-        let served_by: BTreeSet<String> = (0..count)
-            .map(|turn| exchange_tcp(addr, server, turn))
-            .collect();
+        // Concurrent clients keep more than one connection open at once; sequential single-client
+        // dials let macOS kqueue's LIFO `EV_ONESHOT` list wake the same newly re-armed thread on
+        // every turn when `Runtime` setup between turns takes longer than serving the request.
+        let served_by: BTreeSet<String> = std::thread::scope(|scope| {
+            std::array::from_fn::<_, CLIENTS, _>(|worker| {
+                scope.spawn(move || -> BTreeSet<String> {
+                    (worker..count)
+                        .step_by(CLIENTS)
+                        .map(|turn| exchange_tcp(addr, server, turn))
+                        .collect()
+                })
+            })
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("client worker"))
+            .collect()
+        });
 
         serving.stop();
 
