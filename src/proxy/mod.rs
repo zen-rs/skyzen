@@ -357,7 +357,8 @@ impl Proxy {
                 "Proxy::new needs a thread that runs compio; on another runtime use \
                  Proxy::on_current_thread",
             )
-            .shared();
+            .shared()
+            .with_recv_ring(http_kit_io::compio::RecvRing::default());
         compio::runtime::Runtime::with_current(|runtime| {
             Self::on_current_thread(upstream, io, Getaddrinfo, runtime)
         })

@@ -74,7 +74,10 @@ impl ServingThread {
     #[doc(hidden)]
     #[must_use]
     pub fn service_pools(&self) -> super::native::ServicePools {
-        super::native::ServicePools::new(self.compio.as_ref().map(Compio::shared))
+        super::native::ServicePools::new(self.compio.as_ref().map(|ring| {
+            ring.shared()
+                .with_recv_ring(http_kit_io::compio::RecvRing::default())
+        }))
     }
 }
 

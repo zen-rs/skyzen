@@ -22,19 +22,20 @@
 //! process: each thread registers its ring when it builds its runtime, and the sockets take their
 //! options when they are bound.
 //!
-//! The ring is fixed when a thread builds its runtime: compio registers it with the kernel then,
-//! and a provided buffer ring cannot be resized. On Linux each serving thread creates, registers
-//! and drives its `io_uring` alone, so the ring is set up with `IORING_SETUP_SINGLE_ISSUER`,
-//! `IORING_SETUP_DEFER_TASKRUN` and `IORING_SETUP_TASKRUN_FLAG`: completion `task_work` runs inside
-//! the thread's next `io_uring_enter` wait instead of interrupting user space per arrival, and
-//! `IORING_SQ_TASKRUN` makes non-blocking submits carry `IORING_ENTER_GETEVENTS` whenever deferred
-//! completions are pending. Kernels before Linux 6.1 step down to `IORING_SETUP_SINGLE_ISSUER`
-//! alone, and kernels before 6.0 (or hosts where `io_uring` itself is blocked) fall back to
-//! compio's default setup rather than dropping an `io_uring`-capable kernel onto `epoll`. The
-//! receive ring is registered for incremental
-//! consumption (`IOU_PBUF_RING_INC`): a receive takes only the bytes it needs from a buffer and
-//! the next continues in it, so many small reads share one buffer. Kernels before Linux 6.12
-//! reject that, and compio's fork then registers the ring consuming whole buffers. The other two are shared handles, like
+//! The receive ring is fixed when a thread starts serving: `http-kit-io` registers it on its own
+//! buffer group before the thread accepts, and a provided buffer ring cannot be resized. On Linux
+//! each serving thread creates, registers and drives its `io_uring` alone, so the ring is set up
+//! with `IORING_SETUP_SINGLE_ISSUER`, `IORING_SETUP_DEFER_TASKRUN` and
+//! `IORING_SETUP_TASKRUN_FLAG`: completion `task_work` runs inside the thread's next
+//! `io_uring_enter` wait instead of interrupting user space per arrival, and `IORING_SQ_TASKRUN`
+//! makes non-blocking submits carry `IORING_ENTER_GETEVENTS` whenever deferred completions are
+//! pending. Kernels before Linux 6.1 step down to `IORING_SETUP_SINGLE_ISSUER` alone, and kernels
+//! before 6.0 (or hosts where `io_uring` itself is blocked) fall back to compio's default setup
+//! rather than dropping an `io_uring`-capable kernel onto `epoll`. The receive ring is registered
+//! for incremental consumption (`IOU_PBUF_RING_INC`): a receive takes only the bytes it needs from
+//! a buffer and the next continues in it, so many small reads share one buffer. Kernels before
+//! Linux 6.12 reject that, and `http-kit-io` then registers the ring consuming whole buffers. The
+//! other two are shared handles, like
 //! [`StaticCacheSettings`](crate::static_files::StaticCacheSettings): every serving thread's
 //! driver holds a clone of the same two, and a handler that extracts [`IoSettings`] changes them
 //! for every thread at once. A new zero-copy threshold applies to the next write of every
@@ -93,9 +94,9 @@ pub struct IoOptions {
     pub busy_poll: Option<BusyPoll>,
 }
 
-/// compio's own buffer length (`ProactorBuilder`'s `buffer_pool_buffer_len` default), which the
-/// ring keeps unless the operator sets one.
-const DEFAULT_RECV_BUFFER_LEN: NonZeroUsize = NonZeroUsize::new(8 * 1024).unwrap();
+/// Default buffer length of each entry in the receive ring (`8 KiB`), matching
+/// [`http_kit_io::compio::RecvRing::DEFAULT_BUFFER_LEN`].
+const DEFAULT_RECV_BUFFER_LEN: NonZeroUsize = http_kit_io::compio::RecvRing::DEFAULT_BUFFER_LEN;
 
 impl IoOptions {
     /// The driver every serving thread runs its sockets on, holding the two shared handles these
@@ -213,8 +214,8 @@ where
     Some(parsed)
 }
 
-/// The provided buffer ring a serving thread's runtime receives into: `buffers` buffers of
-/// `buffer_len` bytes each, which compio rounds up to a power of two.
+/// The provided buffer ring a serving thread's `http-kit-io` driver receives into: `buffers`
+/// buffers (rounded up to a power of two, capped at `32768`) of `buffer_len` bytes each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecvRing {
     buffers: NonZeroU16,
@@ -222,7 +223,7 @@ pub struct RecvRing {
 }
 
 impl RecvRing {
-    /// How many buffers the ring holds, as asked of compio.
+    /// How many buffers the ring holds, as asked of `http-kit-io`.
     #[must_use]
     pub const fn buffers(&self) -> NonZeroU16 {
         self.buffers
@@ -317,26 +318,41 @@ impl IoSettings {
         self.driver.clone()
     }
 
-    /// Register the current serving thread's region of [`fixed_buffers`](Self::fixed_buffers)
-    /// bytes on its ring, and return the driver its listeners are made with, so every connection
-    /// they accept sends from the region. Without a region to register (a size of `0`, a ring
-    /// compio put on polling, a platform other than Linux) the driver carries none.
+    /// Register the current serving thread's provided receive ring ([`recv_ring`](Self::recv_ring))
+    /// and region of [`fixed_buffers`](Self::fixed_buffers) bytes on its ring, and return the
+    /// driver its listeners are made with, so every connection they accept shares that receive
+    /// ring and sends from the region. On a ring compio put on polling or a platform other than
+    /// Linux, nothing is registered; with a `fixed_buffers` size of `0`, no fixed-buffer region is
+    /// registered.
     ///
     /// Called once per thread, inside the runtime [`runtime`](Self::runtime) built for it,
     /// before it accepts.
     ///
     /// # Errors
     ///
-    /// The region cannot be mapped, or the kernel refuses to register it: over `RLIMIT_MEMLOCK`.
+    /// The receive ring or fixed-buffer region cannot be mapped, or the kernel refuses to register
+    /// it (for `--fixed-buffers`, over `RLIMIT_MEMLOCK`).
     pub(super) async fn register_region(&self) -> Result<Compio<Ring>, RuntimeFailure> {
+        let fixed = self.fixed_buffers() > 0;
         self.driver
+            .clone()
+            .with_recv_ring(http_kit_io::compio::RecvRing::new(
+                self.recv_ring.buffers,
+                self.recv_ring.buffer_len,
+            ))
             .register_fixed_region()
             .await
-            .map_err(RuntimeFailure::FixedBuffers)
+            .map_err(|error| {
+                if fixed {
+                    RuntimeFailure::FixedBuffers(error)
+                } else {
+                    RuntimeFailure::Listener(error)
+                }
+            })
     }
 
-    /// A serving thread's runtime, its buffer ring sized as [`recv_ring`](Self::recv_ring) says,
-    /// and its `io_uring` registered to busy-poll when [`busy_poll`](Self::busy_poll) is on.
+    /// A serving thread's runtime, its `io_uring` configured for single-issuer deferred
+    /// `task_work` on Linux and registered to busy-poll when [`busy_poll`](Self::busy_poll) is on.
     ///
     /// Called on the thread that runs the runtime, which is the only one its ring takes a
     /// registration from.
@@ -345,21 +361,9 @@ impl IoSettings {
     ///
     /// The runtime cannot be created, or busy polling is on and the ring cannot be registered.
     pub(super) fn runtime(&self) -> Result<executor_core::compio::Runtime, RuntimeFailure> {
-        let mut proactor = compio::driver::ProactorBuilder::new();
-        proactor
-            .buffer_pool_size(self.recv_ring.buffers)
-            .buffer_pool_buffer_len(self.recv_ring.buffer_len.get());
+        let proactor = compio::driver::ProactorBuilder::new();
         #[cfg(target_os = "linux")]
-        let runtime = {
-            // Incremental consumption: a receive fills only the part of a buffer it needs, so small
-            // reads share one buffer. A kernel before 6.12 rejects the flag and compio's fork
-            // registers the ring whole-buffer instead.
-            proactor.buffer_pool_flag(
-                u16::try_from(io_uring::types::IOU_PBUF_RING_INC)
-                    .expect("`IOU_PBUF_RING_INC` (2) fits `io_uring_buf_reg`'s u16 flags"),
-            );
-            build_linux_runtime(&proactor)?
-        };
+        let runtime = build_linux_runtime(&proactor)?;
         #[cfg(not(target_os = "linux"))]
         let runtime = compio::runtime::Runtime::builder()
             .with_proactor(proactor)
@@ -641,7 +645,16 @@ mod tests {
             None,
         );
         let runtime = settings.runtime().expect("a runtime with a sized ring");
-        runtime.block_on(async {});
+        runtime.block_on(async {
+            let ring = settings
+                .register_region()
+                .await
+                .expect("the serving thread registers its receive ring");
+            assert_eq!(ring.recv_ring().buffers().get(), 256);
+            assert!(ring.recv_ring().incremental());
+            #[cfg(target_os = "linux")]
+            assert!(ring.is_recv_ring_incremental().is_some());
+        });
     }
 
     #[test]

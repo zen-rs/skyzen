@@ -731,6 +731,7 @@ mod tests {
     fn thread() -> ServingThread {
         use futures_util::FutureExt as _;
 
+        compio::runtime::Runtime::with_current(|_| ());
         // A ring asked for no region registers nothing, so this resolves without suspending.
         let ring = http_kit_io::compio::Compio::default()
             .register_fixed_region()
@@ -916,12 +917,12 @@ mod tests {
             .collect();
         std::fs::write(dir.path().join("大きい.txt"), &payload).unwrap();
         let settings = StaticCacheSettings::new(16, 1024);
-        let router = build(Route::new((
-            StaticDir::new("/s", dir.path(), &thread()).cache(settings),
-        )))
-        .unwrap();
 
         run(async {
+            let router = build(Route::new((
+                StaticDir::new("/s", dir.path(), &thread()).cache(settings),
+            )))
+            .unwrap();
             for _ in 0..2 {
                 // The second pass is served from the cache's open descriptor.
                 let mut request = get_request(&uri("大きい.txt"));
@@ -954,12 +955,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("小.txt"), CJK).unwrap();
         let settings = StaticCacheSettings::new(16, 64 * 1024);
-        let router = build(Route::new((
-            StaticDir::new("/s", dir.path(), &thread()).cache(settings.clone()),
-        )))
-        .unwrap();
 
         run(async {
+            let router = build(Route::new((
+                StaticDir::new("/s", dir.path(), &thread()).cache(settings.clone()),
+            )))
+            .unwrap();
             let response = router
                 .clone()
                 .go(get_request(&uri("小.txt")))
@@ -1004,11 +1005,11 @@ mod tests {
     fn a_configured_cache_control_reaches_the_response() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("app.js"), b"console.log(1)").unwrap();
-        let router = build(Route::new((StaticDir::new("/s", dir.path(), &thread())
-            .cache_control(HeaderValue::from_static("public, max-age=60")),)))
-        .unwrap();
 
         run(async {
+            let router = build(Route::new((StaticDir::new("/s", dir.path(), &thread())
+                .cache_control(HeaderValue::from_static("public, max-age=60")),)))
+            .unwrap();
             let response = router.go(get_request("/s/app.js")).await.unwrap();
             assert_eq!(
                 header(&response, header::CACHE_CONTROL),
@@ -1186,12 +1187,12 @@ mod tests {
         let path = dir.path().join("번들.js");
         std::fs::write(&path, "옛날").unwrap();
         let settings = StaticCacheSettings::new(16, 0);
-        let router = build(Route::new((
-            StaticDir::new("/s", dir.path(), &thread()).cache(settings),
-        )))
-        .unwrap();
 
         run(async {
+            let router = build(Route::new((
+                StaticDir::new("/s", dir.path(), &thread()).cache(settings),
+            )))
+            .unwrap();
             let first = router
                 .clone()
                 .go(get_request(&uri("번들.js")))
@@ -1356,7 +1357,9 @@ mod tests {
     #[should_panic(expected = "cannot watch")]
     fn a_directory_that_cannot_be_watched_stops_the_router() {
         let dir = tempfile::tempdir().unwrap();
-        let _ = router(&dir.path().join("does-not-exist"));
+        run(async {
+            let _ = router(&dir.path().join("does-not-exist"));
+        });
     }
 
     /// A serving thread whose ring registered a region of `fixed_buffers` bytes, with writes from

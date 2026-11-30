@@ -282,8 +282,8 @@ pub(super) struct Plan<F, W> {
     /// How many connections one thread keeps open before it refuses more, on cleartext and TLS
     /// listeners alike.
     pub(super) max_connections: NonZeroUsize,
-    /// The receive ring every thread's runtime is built with, and the driver, carrying the shared
-    /// zero-copy and file-table settings, its sockets run on.
+    /// The receive ring and fixed-buffer region every thread's `Compio<Ring>` registers, and the
+    /// driver, carrying the shared zero-copy and file-table settings, its sockets run on.
     pub(super) io: IoSettings,
     /// The server that answers cleartext TCP connections.
     pub(super) server: HttpServer,
@@ -397,12 +397,13 @@ where
     })
 }
 
-/// Register the current serving thread's region and build the endpoint it serves; called inside
-/// its runtime, before it accepts.
+/// Register the current serving thread's receive ring and fixed-buffer region and build the
+/// endpoint it serves; called inside its runtime, before it accepts.
 ///
-/// The listeners are made with the driver this returns, so every connection sends from the
-/// region, and the factory is handed it, so the static file cache can read files into it. The
-/// router is built here, on the thread that serves it, so it may hold anything.
+/// The listeners are made with the driver this returns, so every connection shares the thread's
+/// receive ring and sends from the region, and the factory is handed it, so the static file cache
+/// can read files into it. The router is built here, on the thread that serves it, so it may hold
+/// anything.
 async fn build<F, A, W>(plan: &Plan<F, W>) -> Result<(Compio<Ring>, A), RuntimeFailure>
 where
     F: EndpointFactory<ServingThread>,
@@ -1227,10 +1228,25 @@ mod tests {
     }
 
     fn assert_spread(addr: std::net::SocketAddr, server: HttpServer, serving: Serving) {
+        const CLIENTS: usize = 4;
+
         let count = if server == HttpServer::H1 { 128 } else { 48 };
-        let served_by: BTreeSet<String> = (0..count)
-            .map(|turn| exchange_tcp(addr, server, turn))
-            .collect();
+        // Concurrent clients keep more than one connection open at once; sequential single-client
+        // dials let macOS kqueue's LIFO `EV_ONESHOT` list wake the same newly re-armed thread on
+        // every turn when `Runtime` setup between turns takes longer than serving the request.
+        let served_by: BTreeSet<String> = std::thread::scope(|scope| {
+            std::array::from_fn::<_, CLIENTS, _>(|worker| {
+                scope.spawn(move || -> BTreeSet<String> {
+                    (worker..count)
+                        .step_by(CLIENTS)
+                        .map(|turn| exchange_tcp(addr, server, turn))
+                        .collect()
+                })
+            })
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("client worker"))
+            .collect()
+        });
 
         serving.stop();
 
