@@ -282,8 +282,8 @@ pub(super) struct Plan<F, W> {
     /// How many connections one thread keeps open before it refuses more, on cleartext and TLS
     /// listeners alike.
     pub(super) max_connections: NonZeroUsize,
-    /// The receive ring every thread's runtime is built with, and the driver, carrying the shared
-    /// zero-copy and file-table settings, its sockets run on.
+    /// The receive ring and fixed-buffer region every thread's `Compio<Ring>` registers, and the
+    /// driver, carrying the shared zero-copy and file-table settings, its sockets run on.
     pub(super) io: IoSettings,
     /// The server that answers cleartext TCP connections.
     pub(super) server: HttpServer,
@@ -397,12 +397,13 @@ where
     })
 }
 
-/// Register the current serving thread's region and build the endpoint it serves; called inside
-/// its runtime, before it accepts.
+/// Register the current serving thread's receive ring and fixed-buffer region and build the
+/// endpoint it serves; called inside its runtime, before it accepts.
 ///
-/// The listeners are made with the driver this returns, so every connection sends from the
-/// region, and the factory is handed it, so the static file cache can read files into it. The
-/// router is built here, on the thread that serves it, so it may hold anything.
+/// The listeners are made with the driver this returns, so every connection shares the thread's
+/// receive ring and sends from the region, and the factory is handed it, so the static file cache
+/// can read files into it. The router is built here, on the thread that serves it, so it may hold
+/// anything.
 async fn build<F, A, W>(plan: &Plan<F, W>) -> Result<(Compio<Ring>, A), RuntimeFailure>
 where
     F: EndpointFactory<ServingThread>,

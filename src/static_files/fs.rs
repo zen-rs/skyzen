@@ -163,7 +163,7 @@ impl sealed::Ops for CompioFs {
 
     async fn read(&self, handle: Self::Handle, len: u64) -> io::Result<Bytes> {
         use compio::{
-            buf::{BufResult, IntoInner as _, IoBuf as _},
+            buf::{BufResult, IntoInner as _, IoBufExt as _},
             io::AsyncReadAtExt as _,
         };
 
