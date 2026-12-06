@@ -2,10 +2,14 @@
 //!
 //! This middleware inspects the `Accept-Encoding` header and compresses responses using
 //! `zstd`, `br`, `gzip`, or `deflate` when the client signals support for those algorithms.
-//! Compression is automatically skipped for responses that are already encoded, are too small,
-//! use an incompressible content type (including `text/event-stream`), or — for known-length
-//! responses — when the negotiated encoding would not improve the payload size. Streaming
-//! responses of unknown length are compressed frame-by-frame and flushed after each chunk.
+//! Compression is automatically skipped for responses that are already encoded, carry
+//! `206 Partial Content` (whose `Content-Range` offsets belong to the selected representation),
+//! are smaller than the configured minimum size, use an incompressible content type (including
+//! `text/event-stream`), or — for known-length responses — when the negotiated encoding would not
+//! improve the payload size. Every response eligible for encoding negotiation carries
+//! `Vary: Accept-Encoding`, including the uncompressed (`identity`) path, so shared caches key
+//! representations by `Accept-Encoding`. Streaming responses of unknown length are compressed
+//! frame-by-frame and flushed after each chunk.
 
 use std::{
     cmp::Ordering,
@@ -102,14 +106,17 @@ impl CompressionMiddleware {
         best.map(|candidate| candidate.encoding)
     }
 
-    fn is_response_eligible(request: &Request, response: &Response) -> bool {
+    fn is_response_eligible(&self, request: &Request, response: &Response) -> bool {
         if matches!(request.method(), &Method::HEAD) {
             return false;
         }
 
         let status = response.status();
         let code = status.as_u16();
-        if code < 200 || code == 204 || code == 205 || code == 304 {
+        // Skip 1xx, bodyless statuses, and 206 Partial Content: a 206 carries a byte slice whose
+        // `Content-Range` offsets and total length refer to the already-selected representation,
+        // so compressing that slice dynamically would invalidate both framing and reassembly.
+        if code < 200 || matches!(code, 204 | 205 | 206 | 304) {
             return false;
         }
 
@@ -121,7 +128,14 @@ impl CompressionMiddleware {
             return false;
         }
 
-        !matches!(response.body().is_empty(), Some(true))
+        if matches!(response.body().is_empty(), Some(true)) {
+            return false;
+        }
+
+        response
+            .body()
+            .len()
+            .is_none_or(|len| len >= self.config.minimum_size)
     }
 
     async fn compress_response(
@@ -139,12 +153,6 @@ impl CompressionMiddleware {
             .await
             .map_err(|_| CompressionError::new())?;
 
-        if original.len() < self.config.minimum_size {
-            set_content_length(response, original.len());
-            *response.body_mut() = Body::from_bytes(original);
-            return Ok(());
-        }
-
         let compressed = encoding
             .compress(original.as_ref(), self.config.level)
             .map_err(|_| CompressionError::new())?;
@@ -160,7 +168,6 @@ impl CompressionMiddleware {
         response
             .headers_mut()
             .insert(CONTENT_ENCODING, encoding.header_value());
-        ensure_vary_accept_encoding(response.headers_mut());
         Ok(())
     }
 
@@ -177,7 +184,6 @@ impl CompressionMiddleware {
         response
             .headers_mut()
             .insert(CONTENT_ENCODING, encoding.header_value());
-        ensure_vary_accept_encoding(response.headers_mut());
         *response.body_mut() = Body::from_stream(stream);
         Ok(())
     }
@@ -187,7 +193,8 @@ impl Middleware for CompressionMiddleware {
     async fn handle(&self, request: &mut Request, next: Next<'_>) -> Result<Response, Error> {
         let mut response = next.run(request).await?;
 
-        if Self::is_response_eligible(request, &response) {
+        if self.is_response_eligible(request, &response) {
+            ensure_vary_accept_encoding(response.headers_mut());
             if let Some(encoding) = self.negotiate_encoding(request) {
                 self.compress_response(&mut response, encoding).await?;
             }
@@ -308,16 +315,20 @@ fn set_content_length(response: &mut Response, len: usize) {
 }
 
 fn ensure_vary_accept_encoding(headers: &mut HeaderMap) {
+    if headers.get_all(VARY).iter().any(|value| {
+        value.to_str().is_ok_and(|existing| {
+            existing.split(',').any(|segment| {
+                let token = segment.trim();
+                token == "*" || token.eq_ignore_ascii_case("accept-encoding")
+            })
+        })
+    }) {
+        return;
+    }
+
     match headers.get_mut(VARY) {
         Some(value) => {
             if let Ok(existing) = value.to_str() {
-                if existing
-                    .split(',')
-                    .any(|segment| segment.trim().eq_ignore_ascii_case("accept-encoding"))
-                {
-                    return;
-                }
-
                 let mut combined = existing.trim().to_owned();
                 if !combined.is_empty() {
                     combined.push_str(", ");
@@ -700,7 +711,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn skips_compression_without_matching_encoding() {
+    async fn skips_compression_without_matching_encoding_and_sets_vary() {
         let middleware = CompressionMiddleware::new().minimum_size(0);
         let mut request = request_with_encoding(None);
         let endpoint = StaticEndpoint::new("plain body");
@@ -710,6 +721,13 @@ mod tests {
             .unwrap();
 
         assert!(response.headers().get(CONTENT_ENCODING).is_none());
+        assert_eq!(
+            response
+                .headers()
+                .get(VARY)
+                .and_then(|value| value.to_str().ok()),
+            Some("Accept-Encoding")
+        );
         let body = response
             .body_mut()
             .take()
@@ -742,25 +760,28 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn enforces_minimum_size() {
+    async fn enforces_minimum_size_without_emitting_vary() {
         let payload = "tiny";
         let middleware = CompressionMiddleware::new().minimum_size(payload.len() + 1);
-        let mut request = request_with_encoding(Some("gzip"));
         let endpoint = StaticEndpoint::new(payload);
 
-        let mut response = apply(&middleware, &mut request, endpoint.clone())
-            .await
-            .unwrap();
-        assert!(response.headers().get(CONTENT_ENCODING).is_none());
+        for accept_encoding in [Some("gzip"), None] {
+            let mut request = request_with_encoding(accept_encoding);
+            let mut response = apply(&middleware, &mut request, endpoint.clone())
+                .await
+                .unwrap();
+            assert!(response.headers().get(CONTENT_ENCODING).is_none());
+            assert!(response.headers().get(VARY).is_none());
 
-        let body = response
-            .body_mut()
-            .take()
-            .unwrap()
-            .into_bytes()
-            .await
-            .unwrap();
-        assert_eq!(body.as_ref(), payload.as_bytes());
+            let body = response
+                .body_mut()
+                .take()
+                .unwrap()
+                .into_bytes()
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), payload.as_bytes());
+        }
     }
 
     #[derive(Clone)]
@@ -930,24 +951,139 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn appends_vary_header_once() {
+    async fn appends_vary_header_once_and_preserves_wildcard() {
         let middleware = CompressionMiddleware::new().minimum_size(0);
-        let mut request = request_with_encoding(Some("gzip"));
         let endpoint = StaticEndpoint::new(&"payload".repeat(60))
             .with_vary(HeaderValue::from_static("Accept-Language"));
 
-        let response = apply(&middleware, &mut request, endpoint.clone())
-            .await
-            .unwrap();
-        let vary = response.headers().get(VARY).unwrap().to_str().unwrap();
-        assert_eq!(vary, "Accept-Language, Accept-Encoding");
+        for accept_encoding in [Some("gzip"), None] {
+            let mut request = request_with_encoding(accept_encoding);
+            let response = apply(&middleware, &mut request, endpoint.clone())
+                .await
+                .unwrap();
+            let vary = response.headers().get(VARY).unwrap().to_str().unwrap();
+            assert_eq!(vary, "Accept-Language, Accept-Encoding");
+        }
 
-        // Run again to ensure we do not duplicate the header.
-        let response = apply(&middleware, &mut request, endpoint.clone())
+        let wildcard_endpoint =
+            StaticEndpoint::new(&"payload".repeat(60)).with_vary(HeaderValue::from_static("*"));
+        let mut request = request_with_encoding(Some("gzip"));
+        let response = apply(&middleware, &mut request, wildcard_endpoint)
             .await
             .unwrap();
-        let vary = response.headers().get(VARY).unwrap().to_str().unwrap();
-        assert_eq!(vary, "Accept-Language, Accept-Encoding");
+        assert_eq!(response.headers().get(VARY).unwrap(), "*");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn skips_206_partial_content_responses() {
+        use http::header::CONTENT_RANGE;
+
+        let middleware = CompressionMiddleware::new().minimum_size(0);
+        let slice = "compressible range payload ".repeat(40);
+        let single_body = slice.clone();
+        let single_range = FnEndpoint(move || {
+            let mut response = Response::new(Body::from_bytes(single_body.clone()));
+            *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            response.headers_mut().insert(
+                CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes 0-{}/5000", single_body.len() - 1)).unwrap(),
+            );
+            response
+        });
+
+        let mut request = request_with_encoding(Some("gzip"));
+        let response = apply(&middleware, &mut request, single_range)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(response.headers().get(CONTENT_ENCODING).is_none());
+        assert!(response.headers().get(VARY).is_none());
+        assert_eq!(
+            response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("bytes 0-{}/5000", slice.len() - 1).as_str())
+        );
+        assert_eq!(response.into_body().into_string().await.unwrap(), slice);
+
+        let multipart_payload = format!(
+            "--b\r\nContent-Type: text/plain\r\nContent-Range: bytes 0-99/5000\r\n\r\n{}\r\n--b--\r\n",
+            "a".repeat(100)
+        );
+        let multipart_body = multipart_payload.clone();
+        let multi_range = FnEndpoint(move || {
+            let stream =
+                futures_util::stream::iter(vec![Ok::<_, Infallible>(multipart_body.clone())]);
+            let mut response = Response::new(Body::from_stream(stream));
+            *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+            response.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("multipart/byteranges; boundary=b"),
+            );
+            response
+        });
+
+        let mut request = request_with_encoding(Some("gzip"));
+        let response = apply(&middleware, &mut request, multi_range).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(response.headers().get(CONTENT_ENCODING).is_none());
+        assert!(response.headers().get(VARY).is_none());
+        assert_eq!(
+            response.into_body().into_string().await.unwrap(),
+            multipart_payload
+        );
+    }
+
+    #[cfg(all(feature = "static-files", not(target_arch = "wasm32")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn leaves_static_dir_range_responses_uncompressed() {
+        use crate::{
+            routing::{build, Route},
+            runtime::ServingThread,
+            static_files::{BlockingFs, StaticDir},
+        };
+        use http::header::{CONTENT_RANGE, RANGE};
+
+        let dir = tempfile::tempdir().unwrap();
+        let content = "static file compressible line\n".repeat(100);
+        std::fs::write(dir.path().join("notes.txt"), &content).unwrap();
+
+        let router = build(
+            Route::new((
+                StaticDir::new("/s", dir.path(), &ServingThread::without_compio())
+                    .filesystem(BlockingFs),
+            ))
+            .layer(CompressionMiddleware::new().minimum_size(0)),
+        )
+        .unwrap();
+
+        let mut request = Request::new(Body::empty());
+        *request.uri_mut() = "/s/notes.txt".parse().unwrap();
+        *request.method_mut() = Method::GET;
+        request
+            .headers_mut()
+            .insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        request
+            .headers_mut()
+            .insert(RANGE, HeaderValue::from_static("bytes=100-699"));
+
+        let response = router.go(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(response.headers().get(CONTENT_ENCODING).is_none());
+        assert!(response.headers().get(VARY).is_none());
+        assert_eq!(
+            response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("bytes 100-699/{}", content.len()).as_str())
+        );
+        let body = response.into_body().into_bytes().await.unwrap();
+        assert_eq!(body.as_ref(), &content.as_bytes()[100..=699]);
     }
 
     #[cfg(feature = "compress-br")]

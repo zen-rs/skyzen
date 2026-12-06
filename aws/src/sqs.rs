@@ -57,25 +57,27 @@ pub enum SqsDeduplication {
     /// queue already computes one would deduplicate twice over.
     #[default]
     Queue,
-    /// Derive the id client-side from a SHA-256 digest of the message body.
+    /// Derive the id client-side from a SHA-256 digest of the raw message payload.
     ///
     /// Use this against a queue *without* `ContentBasedDeduplication`, where SQS rejects a send
-    /// that carries no id. Two identical bodies inside the deduplication window collapse into one
-    /// message — the same rule the server-side option applies, computed here instead.
+    /// that carries no id. Two identical payloads inside the deduplication window collapse into
+    /// one message, while distinct payloads that happen to share a base64 wire body (such as
+    /// binary `[0xff]` and verbatim text `"/w=="`) produce distinct ids because the digest runs on
+    /// the caller's bytes before transport encoding.
     ContentHash,
 }
 
 impl SqsDeduplication {
-    /// The `MessageDeduplicationId` for one encoded body, if this strategy sends one.
+    /// The `MessageDeduplicationId` for one raw message payload, if this strategy sends one.
     ///
     /// A SHA-256 digest renders as 64 hex characters, comfortably inside SQS' 128-character limit
     /// and its allowed alphabet.
-    fn id_for(self, body: &str) -> Option<String> {
+    fn id_for(self, payload: &[u8]) -> Option<String> {
         match self {
             Self::Queue => None,
             Self::ContentHash => {
                 use sha2::{Digest, Sha256};
-                Some(format!("{:x}", Sha256::digest(body.as_bytes())))
+                Some(format!("{:x}", Sha256::digest(payload)))
             }
         }
     }
@@ -292,7 +294,7 @@ impl SqsQueue {
     fn apply_fifo<B>(
         &self,
         builder: B,
-        body: &str,
+        payload: &[u8],
         group: impl FnOnce(B, &str) -> B,
         dedup: impl FnOnce(B, String) -> B,
     ) -> B {
@@ -300,10 +302,78 @@ impl SqsQueue {
             return builder;
         };
         let builder = group(builder, message_group_id);
-        match self.deduplication.id_for(body) {
+        match self.deduplication.id_for(payload) {
             Some(id) => dedup(builder, id),
             None => builder,
         }
+    }
+
+    /// Build a single `SendMessage` request for `message` and `options`.
+    fn build_send_request(
+        &self,
+        message: &[u8],
+        options: SendOptions,
+    ) -> Result<SendMessageFluentBuilder, QueueError> {
+        let encoded = encode_message(message);
+
+        let mut request = self
+            .client
+            .send_message()
+            .queue_url(&self.queue_url)
+            .message_body(encoded.body.as_str());
+
+        if encoded.base64 {
+            request = request.message_attributes(CONTENT_ENCODING_ATTRIBUTE, base64_attribute()?);
+        }
+
+        if let Some(delay) = options.delay {
+            // A FIFO queue takes its delay on the queue, not per message: SQS rejects
+            // `DelaySeconds` on a `.fifo` send outright.
+            if self.is_fifo() {
+                return Err(QueueError::Unsupported(
+                    "SQS rejects a per-message delay on a FIFO queue; set the queue's own \
+                     delivery delay instead",
+                ));
+            }
+            request = request.delay_seconds(duration_seconds(
+                delay,
+                "a message delay",
+                MAX_DELAY_SECONDS,
+            )?);
+        }
+
+        Ok(self.apply_fifo(
+            request,
+            message,
+            |request, group| request.message_group_id(group),
+            SendMessageFluentBuilder::message_deduplication_id,
+        ))
+    }
+
+    /// Build one `SendMessageBatch` entry for `message`.
+    fn build_batch_entry(
+        &self,
+        chunk_index: usize,
+        offset: usize,
+        message: &[u8],
+    ) -> Result<SendMessageBatchRequestEntry, QueueError> {
+        let encoded = encode_message(message);
+        let mut entry = SendMessageBatchRequestEntry::builder()
+            .id(batch_entry_id(chunk_index, offset).to_string())
+            .message_body(encoded.body.as_str());
+
+        if encoded.base64 {
+            entry = entry.message_attributes(CONTENT_ENCODING_ATTRIBUTE, base64_attribute()?);
+        }
+
+        entry = self.apply_fifo(
+            entry,
+            message,
+            |entry, group| entry.message_group_id(group),
+            SendMessageBatchRequestEntryBuilder::message_deduplication_id,
+        );
+
+        entry.build().map_err(backend_error)
     }
 }
 
@@ -575,42 +645,10 @@ impl MessageQueue for SqsQueue {
     }
 
     async fn send_with(&self, message: &[u8], options: SendOptions) -> Result<(), QueueError> {
-        let encoded = encode_message(message);
-
-        let mut request = self
-            .client
-            .send_message()
-            .queue_url(&self.queue_url)
-            .message_body(encoded.body.as_str());
-
-        if encoded.base64 {
-            request = request.message_attributes(CONTENT_ENCODING_ATTRIBUTE, base64_attribute()?);
-        }
-
-        if let Some(delay) = options.delay {
-            // A FIFO queue takes its delay on the queue, not per message: SQS rejects
-            // `DelaySeconds` on a `.fifo` send outright.
-            if self.is_fifo() {
-                return Err(QueueError::Unsupported(
-                    "SQS rejects a per-message delay on a FIFO queue; set the queue's own \
-                     delivery delay instead",
-                ));
-            }
-            request = request.delay_seconds(duration_seconds(
-                delay,
-                "a message delay",
-                MAX_DELAY_SECONDS,
-            )?);
-        }
-
-        request = self.apply_fifo(
-            request,
-            &encoded.body,
-            |request, group| request.message_group_id(group),
-            SendMessageFluentBuilder::message_deduplication_id,
-        );
-
-        request.send().await.map_err(sdk_error)?;
+        self.build_send_request(message, options)?
+            .send()
+            .await
+            .map_err(sdk_error)?;
         Ok(())
     }
 
@@ -634,24 +672,7 @@ impl MessageQueue for SqsQueue {
             let mut batch = self.client.send_message_batch().queue_url(&self.queue_url);
 
             for (offset, message) in chunk.iter().enumerate() {
-                let encoded = encode_message(message);
-                let mut entry = SendMessageBatchRequestEntry::builder()
-                    .id(batch_entry_id(chunk_index, offset).to_string())
-                    .message_body(encoded.body.as_str());
-
-                if encoded.base64 {
-                    entry =
-                        entry.message_attributes(CONTENT_ENCODING_ATTRIBUTE, base64_attribute()?);
-                }
-
-                entry = self.apply_fifo(
-                    entry,
-                    &encoded.body,
-                    |entry, group| entry.message_group_id(group),
-                    SendMessageBatchRequestEntryBuilder::message_deduplication_id,
-                );
-
-                batch = batch.entries(entry.build().map_err(backend_error)?);
+                batch = batch.entries(self.build_batch_entry(chunk_index, offset, message)?);
             }
 
             let result = batch.send().await.map_err(sdk_error)?;
@@ -1012,17 +1033,75 @@ mod tests {
     }
 
     #[test]
-    fn content_hash_deduplication_is_stable_per_body_and_fits_the_sqs_id_limit() {
-        let first = SqsDeduplication::ContentHash.id_for("payload").unwrap();
-        let again = SqsDeduplication::ContentHash.id_for("payload").unwrap();
-        let other = SqsDeduplication::ContentHash.id_for("payload2").unwrap();
+    fn content_hash_deduplication_is_stable_per_payload_and_fits_the_sqs_id_limit() {
+        let first = SqsDeduplication::ContentHash.id_for(b"payload").unwrap();
+        let again = SqsDeduplication::ContentHash.id_for(b"payload").unwrap();
+        let other = SqsDeduplication::ContentHash.id_for(b"payload2").unwrap();
 
         assert_eq!(first, again);
         assert_ne!(first, other);
         assert_eq!(first.len(), 64);
         assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
 
-        assert!(SqsDeduplication::Queue.id_for("payload").is_none());
+        assert!(SqsDeduplication::Queue.id_for(b"payload").is_none());
+    }
+
+    #[test]
+    fn content_hash_distinguishes_binary_from_matching_base64_text_on_single_and_batch_sends() {
+        use skyzen_services::queue::SendOptions;
+
+        let binary = &[0xff_u8];
+        let text = b"/w==";
+        assert_eq!(encode_message(binary).body, "/w==");
+        assert!(encode_message(binary).base64);
+        assert_eq!(encode_message(text).body, "/w==");
+        assert!(!encode_message(text).base64);
+
+        let queue = SqsQueue::fifo(client(), FIFO_URL, "orders")
+            .unwrap()
+            .with_deduplication(SqsDeduplication::ContentHash)
+            .unwrap();
+
+        let binary_send = queue
+            .build_send_request(binary, SendOptions::new())
+            .unwrap();
+        let text_send = queue.build_send_request(text, SendOptions::new()).unwrap();
+        assert_eq!(binary_send.get_message_body().as_deref(), Some("/w=="));
+        assert_eq!(text_send.get_message_body().as_deref(), Some("/w=="));
+
+        let binary_id = binary_send
+            .get_message_deduplication_id()
+            .as_deref()
+            .expect("ContentHash sets a deduplication id");
+        let text_id = text_send
+            .get_message_deduplication_id()
+            .as_deref()
+            .expect("ContentHash sets a deduplication id");
+        assert_ne!(binary_id, text_id);
+        assert_eq!(
+            binary_id,
+            SqsDeduplication::ContentHash.id_for(binary).unwrap()
+        );
+        assert_eq!(text_id, SqsDeduplication::ContentHash.id_for(text).unwrap());
+
+        let binary_entry = queue.build_batch_entry(0, 0, binary).unwrap();
+        let text_entry = queue.build_batch_entry(0, 1, text).unwrap();
+        assert_eq!(binary_entry.message_body(), "/w==");
+        assert_eq!(text_entry.message_body(), "/w==");
+        assert_eq!(binary_entry.message_deduplication_id(), Some(binary_id));
+        assert_eq!(text_entry.message_deduplication_id(), Some(text_id));
+
+        let queue_dedup = SqsQueue::fifo(client(), FIFO_URL, "orders").unwrap();
+        assert!(queue_dedup
+            .build_send_request(binary, SendOptions::new())
+            .unwrap()
+            .get_message_deduplication_id()
+            .is_none());
+        assert!(queue_dedup
+            .build_batch_entry(0, 0, binary)
+            .unwrap()
+            .message_deduplication_id()
+            .is_none());
     }
 
     #[test]
