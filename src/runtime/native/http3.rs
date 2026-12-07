@@ -589,6 +589,7 @@ mod tests {
                 threads,
                 crate::runtime::native::steering::Pins::default(),
                 None,
+                crate::runtime::native::mptcp::Mptcp::Off,
                 Some(&http3),
             )
             .expect("bind TCP and UDP on one port");
@@ -1050,6 +1051,7 @@ mod tests {
             NonZeroUsize::new(2).unwrap(),
             crate::runtime::native::steering::Pins::default(),
             None,
+            crate::runtime::native::mptcp::Mptcp::Off,
             Some(&http3),
         )
         .expect_err("the UDP port is taken");

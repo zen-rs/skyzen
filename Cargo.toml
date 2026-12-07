@@ -216,6 +216,8 @@ libc = "0.2"
 skyzen-core = { workspace = true, features = ["steering", "busy-poll"] }
 http-kit-tls = { git = "https://github.com/zen-rs/http-kit", branch = "main", default-features = false, features = ["kernel"], optional = true }
 zenwave = { git = "https://github.com/zen-rs/zenwave", branch = "main", default-features = false, features = ["native-compio", "native-http2", "native-kernel-tls"], optional = true }
+# Opt-in Linux `IPPROTO_MPTCP` listening sockets (`--mptcp` / `SKYZEN_MPTCP`).
+zenpath = { git = "https://github.com/zen-rs/zenpath", branch = "main", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # The `Server` tests and `examples/embed_hyper.rs` run their own smol executor.

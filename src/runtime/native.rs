@@ -28,6 +28,7 @@ mod cores;
 mod handoff;
 mod http3;
 mod io_settings;
+mod mptcp;
 pub mod steering;
 mod tls;
 
@@ -36,6 +37,8 @@ pub use busy_poll::{BusyPoll, BusyPollTimeout};
 pub use io_settings::{
     apply_io_overrides, IoOptions, IoSettings, IoSettingsNotConfigured, RecvRing,
 };
+pub use mptcp::Mptcp;
+use mptcp::MptcpError;
 
 use http3::{Http3, Http3Error};
 use steering::SteeringError;
@@ -556,6 +559,8 @@ enum RuntimeFailure {
     Steering(SteeringError),
     /// Busy polling was turned on and cannot be had.
     BusyPoll(BusyPollError),
+    /// MPTCP was forced on and cannot be had.
+    Mptcp(MptcpError),
     /// A serving thread's region of registered buffers (`--fixed-buffers`) cannot be registered.
     FixedBuffers(std::io::Error),
 }
@@ -579,6 +584,7 @@ impl std::fmt::Display for RuntimeFailure {
             Self::Http3(error) => write!(f, "{error}"),
             Self::Steering(error) => write!(f, "{error}"),
             Self::BusyPoll(error) => write!(f, "{error}"),
+            Self::Mptcp(error) => write!(f, "{error}"),
             Self::FixedBuffers(error) => write!(
                 f,
                 "--fixed-buffers: {error}; every serving thread's region is pinned and charged to \
@@ -597,6 +603,7 @@ impl std::error::Error for RuntimeFailure {
             Self::Http3(error) => Some(error),
             Self::Steering(error) => Some(error),
             Self::BusyPoll(error) => Some(error),
+            Self::Mptcp(error) => Some(error),
             Self::QueueConsumer(_) | Self::ThreadExited => None,
         }
     }
@@ -1041,6 +1048,9 @@ fn socket_settings_refusal(options: &LaunchOptions) -> Option<String> {
     if options.io.busy_poll.is_some() {
         return Some(BusyPollError::NotServer.to_string());
     }
+    if options.io.mptcp == Mptcp::On {
+        return Some(MptcpError::NotServer.to_string());
+    }
     None
 }
 
@@ -1127,6 +1137,23 @@ struct ListenerSetup {
     driver: http_kit_io::compio::Compio,
 }
 
+/// Validate Linux socket facilities (steering, busy polling, MPTCP) and bind the serving sockets.
+fn bind_cores(
+    addr: &ListenAddr,
+    threads: NonZeroUsize,
+    steering: Steering,
+    io: &IoOptions,
+    http3: Option<&Http3>,
+) -> Result<cores::Bound, RuntimeFailure> {
+    let pins = steering::decide(steering, threads.get(), addr).map_err(RuntimeFailure::Steering)?;
+    busy_poll::check(io.busy_poll.as_ref(), addr).map_err(RuntimeFailure::BusyPoll)?;
+    mptcp::check(io.mptcp, addr).map_err(RuntimeFailure::Mptcp)?;
+    // QUIC takes the port TLS has on TCP, so a client that follows `Alt-Svc` stays on the host
+    // and port it came to. Bound with the TCP sockets, so a port that cannot be had fails the
+    // start before any thread exists.
+    cores::bind(addr, threads, pins, io.busy_poll.as_ref(), io.mptcp, http3)
+}
+
 /// Bind `addr`, start one serving thread per core, and run until `Ctrl+C`, a fatal consumer
 /// report, or the serving threads' own end.
 ///
@@ -1155,13 +1182,7 @@ where
         driver,
     } = setup;
     let threads = std::thread::available_parallelism()?;
-    let pins =
-        steering::decide(steering, threads.get(), &addr).map_err(RuntimeFailure::Steering)?;
-    busy_poll::check(io.busy_poll.as_ref(), &addr).map_err(RuntimeFailure::BusyPoll)?;
-    // QUIC takes the port TLS has on TCP, so a client that follows `Alt-Svc` stays on the host
-    // and port it came to. Bound with the TCP sockets, so a port that cannot be had fails the
-    // start before any thread exists.
-    let bound = cores::bind(&addr, threads, pins, io.busy_poll.as_ref(), http3.as_ref())?;
+    let bound = bind_cores(&addr, threads, steering, &io, http3.as_ref())?;
     let http3_port = if bound.udp.is_empty() {
         None
     } else {
@@ -1195,7 +1216,8 @@ where
         wrap,
         executor: Arc::new(AnyExecutor::new(SmolGlobal)),
         max_connections,
-        io: IoSettings::new(driver, io.recv_ring(max_connections), io.busy_poll),
+        io: IoSettings::new(driver, io.recv_ring(max_connections), io.busy_poll)
+            .with_mptcp(io.mptcp),
         server,
         tls,
         http3: http3.zip(http3_port).map(|(http3, port)| cores::Http3Plan {

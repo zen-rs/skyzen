@@ -40,6 +40,7 @@ use super::{
     busy_poll::BusyPoll,
     handoff::{Acceptor, Incoming},
     http3::Http3,
+    mptcp::Mptcp,
     steering::Pins,
     tls::{Protocols, ServerTls},
     HttpServer, IoSettings, RuntimeFailure,
@@ -130,11 +131,13 @@ pub(super) fn bind(
     threads: NonZeroUsize,
     pins: Pins,
     busy_poll: Option<&BusyPoll>,
+    mptcp: Mptcp,
     http3: Option<&Http3>,
 ) -> Result<Bound, RuntimeFailure> {
     match addr {
         #[cfg(windows)]
         super::ListenAddr::Tcp(addr) => {
+            let _ = mptcp;
             let ((incoming, acceptor), udp) = with_udp(*addr, threads, busy_poll, http3, |addr| {
                 let (incoming, acceptor) = super::handoff::bind(addr, threads.get())?;
                 let local = incoming[0].local_addr();
@@ -150,7 +153,7 @@ pub(super) fn bind(
         #[cfg(not(windows))]
         super::ListenAddr::Tcp(addr) => {
             let (listeners, udp) = with_udp(*addr, threads, busy_poll, http3, |addr| {
-                let listeners = bind_tcp(addr, threads.get(), &pins, busy_poll)?;
+                let listeners = bind_tcp(addr, threads.get(), &pins, busy_poll, mptcp)?;
                 let local = listeners[0].local_addr()?;
                 Ok((listeners, local))
             })?;
@@ -208,31 +211,45 @@ fn bind_tcp(
     threads: usize,
     pins: &Pins,
     busy_poll: Option<&BusyPoll>,
+    mptcp: Mptcp,
 ) -> io::Result<Vec<std::net::TcpListener>> {
     use socket2::{Domain, Protocol, Socket, Type};
 
     // Listener `index` joins the reuseport group `index`-th, which is the number the steering
     // program answers with.
-    let listener =
-        |addr: std::net::SocketAddr, index: usize| -> io::Result<std::net::TcpListener> {
-            let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-            socket.set_reuse_address(true)?;
-            socket.set_reuse_port(true)?;
-            #[cfg(target_os = "linux")]
-            if let Some(cpu) = pins.cpu(index) {
-                super::steering::set_incoming_cpu(&socket, cpu)?;
-            }
-            // Before `listen`, so no connection is accepted without them.
-            #[cfg(target_os = "linux")]
-            if let Some(busy_poll) = busy_poll {
-                busy_poll.set_on(&socket)?;
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = (pins, index, busy_poll);
-            socket.bind(&addr.into())?;
-            socket.listen(BACKLOG)?;
-            Ok(socket.into())
+    let listener = |addr: std::net::SocketAddr,
+                    index: usize|
+     -> io::Result<std::net::TcpListener> {
+        #[cfg(target_os = "linux")]
+        let socket = if let Some(policy) = mptcp.policy() {
+            let created = zenpath::mptcp::linux::create_socket(Domain::for_address(addr), policy)?;
+            created.socket.set_nonblocking(false)?;
+            created.socket
+        } else {
+            Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?
         };
+        #[cfg(not(target_os = "linux"))]
+        let socket = {
+            let _ = mptcp;
+            Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?
+        };
+        socket.set_reuse_address(true)?;
+        socket.set_reuse_port(true)?;
+        #[cfg(target_os = "linux")]
+        if let Some(cpu) = pins.cpu(index) {
+            super::steering::set_incoming_cpu(&socket, cpu)?;
+        }
+        // Before `listen`, so no connection is accepted without them.
+        #[cfg(target_os = "linux")]
+        if let Some(busy_poll) = busy_poll {
+            busy_poll.set_on(&socket)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (pins, index, busy_poll);
+        socket.bind(&addr.into())?;
+        socket.listen(BACKLOG)?;
+        Ok(socket.into())
+    };
 
     let first = listener(addr, 0)?;
     // Port 0 asked the system for a port; the other listeners join the one it chose.
@@ -252,6 +269,7 @@ fn bind_tcp(
     threads: usize,
     _pins: &Pins,
     _busy_poll: Option<&BusyPoll>,
+    _mptcp: Mptcp,
 ) -> io::Result<Vec<std::net::TcpListener>> {
     use socket2::{Domain, Protocol, Socket, Type};
 
@@ -1094,6 +1112,7 @@ mod tests {
             NonZeroUsize::new(1).unwrap(),
             Pins::default(),
             None,
+            super::Mptcp::Off,
             None,
         )
         .expect("bind");
@@ -1194,6 +1213,7 @@ mod tests {
             threads,
             Pins::default(),
             None,
+            super::Mptcp::Off,
             None,
         )
         .expect("bind");
@@ -1274,6 +1294,7 @@ mod tests {
             NonZeroUsize::new(served.len()).unwrap(),
             cpus,
             None,
+            super::Mptcp::Off,
             None,
         )
         .expect("bind with steering");
@@ -1323,6 +1344,7 @@ mod tests {
             NonZeroUsize::new(1).unwrap(),
             Pins::default(),
             Some(&busy_poll),
+            super::Mptcp::Off,
             None,
         )
         .expect("bind");
@@ -1338,6 +1360,7 @@ mod tests {
             NonZeroUsize::new(4).unwrap(),
             Pins::default(),
             Some(&busy_poll),
+            super::Mptcp::Off,
             None,
         )
         .expect("bind");
@@ -1380,6 +1403,7 @@ mod tests {
             NonZeroUsize::new(2).unwrap(),
             Pins::default(),
             None,
+            super::Mptcp::Off,
             None,
         )
         .expect("bind");
@@ -1415,6 +1439,7 @@ mod tests {
             NonZeroUsize::new(1).unwrap(),
             Pins::default(),
             Some(&busy_poll),
+            super::Mptcp::Off,
             None,
         );
         if net_admin {
@@ -1450,6 +1475,7 @@ mod tests {
                 NonZeroUsize::new(2).unwrap(),
                 Pins::default(),
                 None,
+                super::Mptcp::Off,
                 None,
             )
             .expect("bind the unix socket");
@@ -1501,6 +1527,7 @@ mod tests {
                 NonZeroUsize::new(2).unwrap(),
                 Pins::default(),
                 None,
+                super::Mptcp::Off,
                 None,
             )
             .expect("bind");
@@ -1529,6 +1556,41 @@ mod tests {
                 assert_eq!(body, document, "{server:?}");
             }
         }
+    }
+
+    /// A Linux `IPPROTO_MPTCP` listener accepts both MPTCP and standard single-path TCP clients
+    /// across per-core `SO_REUSEPORT` sockets.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mptcp_listener_accepts_both_mptcp_and_tcp_clients() {
+        let bound = bind(
+            &ListenAddr::Tcp("127.0.0.1:0".parse().unwrap()),
+            NonZeroUsize::new(2).unwrap(),
+            Pins::default(),
+            None,
+            super::Mptcp::Auto,
+            None,
+        )
+        .expect("bind MPTCP listener");
+        let addr = bound.sockets[0].tcp_addr().unwrap().expect("local addr");
+        let serving = Serving::start(bound, HttpServer::H1);
+
+        // Standard single-path TCP client.
+        let tcp_body = exchange(std::net::TcpStream::connect(addr).expect("tcp connect"));
+        assert!(tcp_body.starts_with("skyzen-"), "{tcp_body}");
+
+        // MPTCP client (falls back cleanly when kernel lacks MPTCP).
+        let created = zenpath::mptcp::linux::create_socket(
+            socket2::Domain::IPV4,
+            zenpath::MptcpPolicy::Preferred(zenpath::MultipathService::Handover),
+        )
+        .expect("create MPTCP client socket");
+        created.socket.set_nonblocking(false).unwrap();
+        created.socket.connect(&addr.into()).expect("mptcp connect");
+        let mptcp_body = exchange(std::net::TcpStream::from(created.socket));
+        assert!(mptcp_body.starts_with("skyzen-"), "{mptcp_body}");
+
+        serving.stop();
     }
 
     /// A TCP connection is served with Nagle's algorithm off.
