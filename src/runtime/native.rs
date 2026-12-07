@@ -1565,11 +1565,11 @@ impl Drop for RunningCores {
     }
 }
 
+#[cfg(unix)]
 fn cleanup_unix_socket(addr: &ListenAddr) {
     // The socket file is ours: left behind it becomes the stale path the next bind has to probe,
     // and a dead process gets no later chance to clean it up. Already gone is not a failure — the
     // cleanup goal is met either way.
-    #[cfg(unix)]
     if let ListenAddr::Unix(path) = addr {
         match std::fs::remove_file(path) {
             Ok(()) => {}
@@ -1577,9 +1577,10 @@ fn cleanup_unix_socket(addr: &ListenAddr) {
             Err(error) => warn!("Failed to remove unix socket {}: {error}", path.display()),
         }
     }
-    #[cfg(not(unix))]
-    let _ = addr;
 }
+
+#[cfg(not(unix))]
+const fn cleanup_unix_socket(_addr: &ListenAddr) {}
 
 /// Bind `addr`, start one serving thread per core, and run until `Ctrl+C`, a fatal consumer
 /// report, or the serving threads' own end.
