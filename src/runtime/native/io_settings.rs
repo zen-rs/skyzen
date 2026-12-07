@@ -16,6 +16,7 @@
 //! | `--busy-poll <µs>` | `SKYZEN_BUSY_POLL` | off |
 //! | `--busy-poll-prefer <true\|false>` | `SKYZEN_BUSY_POLL_PREFER` | `false` |
 //! | `--busy-poll-budget <packets>` | `SKYZEN_BUSY_POLL_BUDGET` | the kernel's, 8 |
+//! | `--mptcp [off\|auto\|on]` | `SKYZEN_MPTCP` | `off` |
 //!
 //! Busy polling (see [`BusyPoll`]) is on exactly when `--busy-poll` sets its timeout; the other
 //! two refine it, and setting either without it stops startup. It is fixed for the life of the
@@ -72,7 +73,7 @@ use http_kit_io::compio::{Compio, FileTable, FixedBuffers, Ring, ZeroCopySend};
 use skyzen_core::Extractor;
 use tracing::info;
 
-use super::{busy_poll::BusyPoll, RuntimeFailure};
+use super::{busy_poll::BusyPoll, mptcp::Mptcp, RuntimeFailure};
 use crate::StatusCode;
 
 /// The I/O settings the flags and environment asked for, before the runtime starts.
@@ -92,6 +93,8 @@ pub struct IoOptions {
     pub fixed_buffers: Option<usize>,
     /// Busy polling, when `--busy-poll` turns it on; `None` is off.
     pub busy_poll: Option<BusyPoll>,
+    /// Whether TCP listeners accept Multipath TCP (`--mptcp` / `SKYZEN_MPTCP`).
+    pub mptcp: Mptcp,
 }
 
 /// Default buffer length of each entry in the receive ring (`8 KiB`), matching
@@ -174,7 +177,52 @@ pub fn apply_io_overrides(args: impl IntoIterator<Item = String>) -> IoOptions {
         file_table_slots: setting(&args, "--file-table-slots", "SKYZEN_FILE_TABLE_SLOTS"),
         fixed_buffers: setting(&args, "--fixed-buffers", "SKYZEN_FIXED_BUFFERS"),
         busy_poll,
+        mptcp: mptcp_setting(&args),
     }
+}
+
+/// Parse `--mptcp` (bare flag means `Mptcp::On`, or `--mptcp <off|auto|on>` /
+/// `--mptcp=<off|auto|on>`), falling back to `SKYZEN_MPTCP`, defaulting to [`Mptcp::Off`].
+fn mptcp_setting(args: &[String]) -> Mptcp {
+    const FLAG: &str = "--mptcp";
+    const ENV: &str = "SKYZEN_MPTCP";
+
+    let mut flag_value: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if let Some(inline) = arg
+            .strip_prefix(FLAG)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
+            flag_value = Some(inline.to_owned());
+        } else if arg == FLAG {
+            match args.get(index + 1) {
+                Some(next) if !next.starts_with('-') => {
+                    flag_value = Some(next.clone());
+                    index += 1;
+                }
+                _ => {
+                    flag_value = Some("on".to_owned());
+                }
+            }
+        }
+        index += 1;
+    }
+
+    let (value, origin) = match flag_value {
+        Some(value) => (value, FLAG),
+        None => match std::env::var(ENV) {
+            Ok(value) => (value, ENV),
+            Err(std::env::VarError::NotPresent) => return Mptcp::Off,
+            Err(error) => panic!("{ENV} is not valid text: {error}"),
+        },
+    };
+    let parsed = value
+        .parse()
+        .unwrap_or_else(|error| panic!("invalid {origin} `{value}`: {error}"));
+    info!("{origin} set to {value}");
+    parsed
 }
 
 /// The value `flag` (`--flag value` or `--flag=value`, the last one winning) or else `env` gives.
@@ -255,6 +303,7 @@ pub struct IoSettings {
     driver: Compio,
     recv_ring: RecvRing,
     busy_poll: Option<BusyPoll>,
+    mptcp: Mptcp,
 }
 
 http_error!(
@@ -276,7 +325,14 @@ impl IoSettings {
             driver,
             recv_ring,
             busy_poll,
+            mptcp: Mptcp::Off,
         }
+    }
+
+    /// Records the [`Mptcp`] listener mode the runtime started with.
+    pub(crate) const fn with_mptcp(mut self, mptcp: Mptcp) -> Self {
+        self.mptcp = mptcp;
+        self
     }
 
     /// The threshold from which a write is sent zero-copy, shared by every serving thread.
@@ -309,6 +365,12 @@ impl IoSettings {
     #[must_use]
     pub const fn busy_poll(&self) -> Option<BusyPoll> {
         self.busy_poll
+    }
+
+    /// Multipath TCP listener mode (`--mptcp` / `SKYZEN_MPTCP`).
+    #[must_use]
+    pub const fn mptcp(&self) -> Mptcp {
+        self.mptcp
     }
 
     /// The driver that holds the shared settings alone: a serving thread's timers and QUIC socket
@@ -586,6 +648,7 @@ mod tests {
             "--busy-poll-prefer=true",
             "--busy-poll-budget",
             "64",
+            "--mptcp=auto",
         ]));
         assert_eq!(
             options,
@@ -600,6 +663,7 @@ mod tests {
                     prefer: true,
                     budget: NonZeroU16::new(64),
                 }),
+                mptcp: super::Mptcp::Auto,
             }
         );
         assert_eq!(
@@ -662,6 +726,22 @@ mod tests {
     #[should_panic(expected = "refine busy polling, which is off")]
     fn a_busy_poll_preference_without_busy_polling_stops_the_process() {
         let _ = apply_io_overrides(args(&["--busy-poll-prefer", "true"]));
+    }
+
+    #[test]
+    #[serial]
+    fn bare_mptcp_flag_and_env_override_work() {
+        // SAFETY: the test is serial, so no other thread reads the environment meanwhile.
+        unsafe { std::env::set_var("SKYZEN_MPTCP", "auto") };
+        let from_env = apply_io_overrides(args(&[]));
+        let from_bare_flag = apply_io_overrides(args(&["--mptcp", "--fixed-buffers", "0"]));
+        let from_off_flag = apply_io_overrides(args(&["--mptcp", "off"]));
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("SKYZEN_MPTCP") };
+        assert_eq!(from_env.mptcp, super::Mptcp::Auto);
+        assert_eq!(from_bare_flag.mptcp, super::Mptcp::On);
+        assert_eq!(from_bare_flag.fixed_buffers, Some(0));
+        assert_eq!(from_off_flag.mptcp, super::Mptcp::Off);
     }
 
     #[test]

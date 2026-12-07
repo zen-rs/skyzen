@@ -254,6 +254,7 @@ When integrating into an existing `tokio`, `smol`, or `compio` process (without 
    - **Zero-copy send threshold & file table:** `--zero-copy-threshold <bytes>` / `--file-table-slots <n>` (`SKYZEN_ZERO_COPY_THRESHOLD`, `SKYZEN_FILE_TABLE_SLOTS`); also live-adjustable at runtime by extracting `IoSettings` in a handler.
    - **NAPI busy polling (Linux 6.9+):** `--busy-poll <µs>` (`SKYZEN_BUSY_POLL`), plus `--busy-poll-prefer` and `--busy-poll-budget <n>` (prefer/raised budget require `CAP_NET_ADMIN`). Registers `IORING_REGISTER_NAPI` on each thread's ring and sets `SO_BUSY_POLL*` on TCP/QUIC sockets.
    - **Connection steering:** `--steering auto|on|off` (`SKYZEN_STEERING`); pins serving threads to CPUs and attaches `SO_ATTACH_REUSEPORT_CBPF` so accepted connections stay on the core handling their NIC RX IRQ.
+   - **Multipath TCP listeners (Linux 5.6+):** `--mptcp [off|auto|on]` (`SKYZEN_MPTCP`, bare `--mptcp` means `on`); creates per-core `SO_REUSEPORT` listeners with `IPPROTO_MPTCP` via `zenpath`, accepting both MPTCP and standard TCP clients while preserving steering, busy polling, and `io_uring` adoption.
 5. **Verify and apply host facilities declaratively:** Run `skyzen doctor` to audit kTLS, NIC TLS offload, header/data split, busy polling, IRQ placement, steering, and `RLIMIT_MEMLOCK`, and declare `[native.linux]` + `[native.server]` in `Skyzen.toml` for `skyzen deploy --provider native`:
    ```toml
    [native.server]
