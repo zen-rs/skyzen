@@ -609,6 +609,281 @@ impl std::error::Error for RuntimeFailure {
     }
 }
 
+/// TLS certificate chain and private key supplied to an embedded native server via
+/// [`NativeServerConfig`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum TlsIdentity {
+    /// PEM certificate chain and private key paths on disk.
+    Files(TlsFiles),
+    /// In-memory PEM-encoded certificate chain and private key.
+    Pem {
+        /// PEM-encoded leaf and intermediate certificates.
+        cert_pem: Vec<u8>,
+        /// PEM-encoded private key matching `cert_pem`.
+        key_pem: Vec<u8>,
+    },
+}
+
+impl std::fmt::Debug for TlsIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Files(files) => f.debug_tuple("Files").field(files).finish(),
+            Self::Pem { cert_pem, .. } => f
+                .debug_struct("Pem")
+                .field("cert_pem_bytes", &cert_pem.len())
+                .field("key_pem", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
+/// Configuration for embedding Skyzen's native thread-per-core HTTP/1.1, HTTP/2,
+/// HTTP/3, and WebTransport server inside an existing application or test via [`serve`].
+///
+/// Unlike [`launch`], [`serve`] never installs a `Ctrl+C` handler or calls
+/// `std::process::exit`, returns startup errors as [`NativeServerError`], and exposes
+/// the bound address and graceful shutdown through [`ServerHandle`].
+#[derive(Debug, Clone)]
+pub struct NativeServerConfig {
+    addr: ListenAddr,
+    tls: Option<TlsIdentity>,
+    http3: bool,
+    threads: Option<NonZeroUsize>,
+    steering: Steering,
+    io: IoOptions,
+    server: HttpServer,
+    shutdown_grace_period: std::time::Duration,
+}
+
+impl NativeServerConfig {
+    /// Creates a configuration listening on `addr` with default settings
+    /// (cleartext HTTP/1.1 + HTTP/2 auto-detection, one serving thread per host CPU).
+    #[must_use]
+    pub fn new(addr: ListenAddr) -> Self {
+        Self {
+            addr,
+            tls: None,
+            http3: false,
+            threads: None,
+            steering: Steering::default(),
+            io: IoOptions::default(),
+            server: HttpServer::default(),
+            shutdown_grace_period: SHUTDOWN_GRACE_PERIOD,
+        }
+    }
+
+    /// Creates a configuration listening on TCP (and UDP when HTTP/3 is active) at `addr`.
+    #[must_use]
+    pub fn tcp(addr: SocketAddr) -> Self {
+        Self::new(ListenAddr::Tcp(addr))
+    }
+
+    /// Terminates TLS with `identity` (PEM files or in-memory PEM bytes).
+    ///
+    /// When the `http3` / `webtransport` feature is enabled, HTTP/3 (and WebTransport)
+    /// is served on UDP on the same port as the TLS TCP listener.
+    #[must_use]
+    pub fn tls(mut self, identity: TlsIdentity) -> Self {
+        self.tls = Some(identity);
+        self
+    }
+
+    /// Terminates TLS using PEM certificate and key files on disk.
+    #[must_use]
+    pub fn tls_files(
+        self,
+        cert: impl Into<std::path::PathBuf>,
+        key: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        self.tls(TlsIdentity::Files(TlsFiles {
+            cert: cert.into(),
+            key: key.into(),
+        }))
+    }
+
+    /// Terminates TLS using in-memory PEM-encoded certificate chain and private key bytes.
+    #[must_use]
+    pub fn tls_pem(self, cert_pem: impl Into<Vec<u8>>, key_pem: impl Into<Vec<u8>>) -> Self {
+        self.tls(TlsIdentity::Pem {
+            cert_pem: cert_pem.into(),
+            key_pem: key_pem.into(),
+        })
+    }
+
+    /// Requires HTTP/3 (and WebTransport when the `webtransport` feature is active),
+    /// returning an error from [`serve`] if HTTP/3 cannot be started (e.g. missing TLS
+    /// or UDP bind failure).
+    #[must_use]
+    pub const fn http3(mut self, required: bool) -> Self {
+        self.http3 = required;
+        self
+    }
+
+    /// Sets an explicit serving thread count (defaults to [`std::thread::available_parallelism`]).
+    #[must_use]
+    pub const fn threads(mut self, threads: NonZeroUsize) -> Self {
+        self.threads = Some(threads);
+        self
+    }
+
+    /// Configures connection-to-CPU steering on supported platforms.
+    #[must_use]
+    pub const fn steering(mut self, steering: Steering) -> Self {
+        self.steering = steering;
+        self
+    }
+
+    /// Configures native `compio` I/O options (receive ring, fixed buffers, MPTCP, busy poll).
+    #[must_use]
+    pub const fn io(mut self, io: IoOptions) -> Self {
+        self.io = io;
+        self
+    }
+
+    /// Configures which cleartext protocol server handles plain TCP connections.
+    #[must_use]
+    pub const fn server(mut self, server: HttpServer) -> Self {
+        self.server = server;
+        self
+    }
+
+    /// Sets the maximum time [`ServerHandle::shutdown`] waits for in-flight connections
+    /// to drain before severing them (defaults to [`SHUTDOWN_GRACE_PERIOD`]).
+    #[must_use]
+    pub const fn shutdown_grace_period(mut self, period: std::time::Duration) -> Self {
+        self.shutdown_grace_period = period;
+        self
+    }
+}
+
+/// Error returned when an embedded native server started via [`serve`] cannot bind,
+/// configure TLS/HTTP/3, or initialize its serving threads.
+#[derive(Debug)]
+pub struct NativeServerError(RuntimeFailure);
+
+impl std::fmt::Display for NativeServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for NativeServerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+/// Handle to a running embedded native Skyzen server started via [`serve`].
+///
+/// Exposes the resolved local address (including ephemeral `:0` ports), the active
+/// HTTP/3 / WebTransport UDP port, and graceful [`shutdown`](Self::shutdown).
+/// Dropping the handle without calling [`shutdown`](Self::shutdown) immediately
+/// stops the accept loops and releases the serving threads.
+#[derive(Debug)]
+pub struct ServerHandle {
+    running: RunningCores,
+    grace_period: std::time::Duration,
+}
+
+impl ServerHandle {
+    /// Original listen address requested when starting the server.
+    #[must_use]
+    pub const fn addr(&self) -> &ListenAddr {
+        &self.running.addr
+    }
+
+    /// Actual bound TCP socket address (or `None` for a Unix domain socket).
+    #[must_use]
+    pub const fn local_addr(&self) -> Option<SocketAddr> {
+        self.running.local_addr
+    }
+
+    /// Actual bound UDP port serving HTTP/3 and WebTransport, when active.
+    #[must_use]
+    pub const fn http3_port(&self) -> Option<u16> {
+        self.running.http3_port
+    }
+
+    /// Number of active serving threads.
+    #[must_use]
+    pub const fn threads(&self) -> usize {
+        self.running.threads
+    }
+
+    /// Resolves when all serving threads have exited unexpectedly.
+    pub async fn exited(&self) {
+        let _ = self.running.exited.recv().await;
+    }
+
+    /// Stops accepting new connections, drains active connections up to the
+    /// configured grace period, releases serving threads, and waits for them to exit.
+    pub async fn shutdown(self) -> Shutdown {
+        self.running.shutdown(self.grace_period).await
+    }
+}
+
+/// Starts Skyzen's native thread-per-core server (HTTP/1.1, HTTP/2, TLS, HTTP/3, and
+/// WebTransport) in the background and returns a [`ServerHandle`] once every serving
+/// thread is accepting connections.
+///
+/// Unlike [`launch`], this function does not touch `Ctrl+C`, never calls
+/// `std::process::exit`, and returns startup errors cleanly so GUI applications,
+/// embedded services, and in-process integration tests can manage the server lifecycle.
+///
+/// # Errors
+///
+/// Returns [`NativeServerError`] if TLS, HTTP/3, socket binding, or serving-thread
+/// initialization fails.
+pub async fn serve<F>(
+    config: NativeServerConfig,
+    factory: F,
+) -> Result<ServerHandle, NativeServerError>
+where
+    F: EndpointFactory<ServingThread>,
+    F::Endpoint: ServedRoutes,
+{
+    if try_init_global_executor(SmolGlobal).is_err() {
+        debug!("Global executor already initialized; reusing existing instance");
+    }
+
+    let NativeServerConfig {
+        addr,
+        tls: tls_identity,
+        http3: http3_requested,
+        threads,
+        steering,
+        io,
+        server,
+        shutdown_grace_period,
+    } = config;
+
+    let tls = tls::build_identity(tls_identity.as_ref(), &addr).map_err(NativeServerError)?;
+    let http3 = http3::build(http3_requested, tls.as_ref(), &addr).map_err(NativeServerError)?;
+    let threads = match threads {
+        Some(n) => n,
+        None => std::thread::available_parallelism()
+            .map_err(RuntimeFailure::from)
+            .map_err(NativeServerError)?,
+    };
+    let driver = io.driver();
+    let setup = ListenerSetup {
+        server,
+        tls,
+        http3,
+        steering,
+        io,
+        driver,
+    };
+    let running = RunningCores::start(factory, Ok, addr, setup, threads)
+        .await
+        .map_err(NativeServerError)?;
+
+    Ok(ServerHandle {
+        running,
+        grace_period: shutdown_grace_period,
+    })
+}
+
 /// Everything `#[skyzen::main]` settles before the runtime starts.
 ///
 /// A struct rather than a widening argument list: what the runtime needs to know grows with every
@@ -1154,6 +1429,158 @@ fn bind_cores(
     cores::bind(addr, threads, pins, io.busy_poll.as_ref(), io.mptcp, http3)
 }
 
+/// Live serving threads started by [`RunningCores::start`] and shared by both
+/// [`serve_cores`] (standalone `#[skyzen::main]`) and [`serve`] (embedded [`ServerHandle`]).
+#[derive(Debug)]
+struct RunningCores {
+    addr: ListenAddr,
+    local_addr: Option<SocketAddr>,
+    http3_port: Option<u16>,
+    threads: usize,
+    exited: Receiver<Infallible>,
+    stop: Option<Sender<Infallible>>,
+    drain: Option<Sender<Infallible>>,
+    connections: Receiver<Infallible>,
+    release: Option<Sender<Infallible>>,
+}
+
+impl RunningCores {
+    async fn start<F, A, W>(
+        factory: F,
+        wrap: W,
+        addr: ListenAddr,
+        setup: ListenerSetup,
+        threads: NonZeroUsize,
+    ) -> Result<Self, RuntimeFailure>
+    where
+        F: EndpointFactory<ServingThread>,
+        A: Endpoint + Clone + 'static,
+        W: Fn(F::Endpoint) -> Result<A, RuntimeFailure> + Send + Sync + 'static,
+    {
+        let ListenerSetup {
+            server,
+            tls,
+            http3,
+            steering,
+            io,
+            driver,
+        } = setup;
+        let bound = bind_cores(&addr, threads, steering, &io, http3.as_ref())?;
+        let local_addr = bound
+            .sockets
+            .first()
+            .and_then(cores::Socket::tcp_addr)
+            .transpose()?;
+        let http3_port = if bound.udp.is_empty() {
+            None
+        } else {
+            local_addr.map(|local| local.port())
+        };
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        let http3_note =
+            http3_port.map_or_else(String::new, |port| format!(" (HTTP/3 on udp/{port})"));
+        let listening =
+            local_addr.map_or_else(|| addr.to_string(), |local| format!("{scheme}://{local}"));
+
+        // A drain token for everything that must finish before the server may stop, the
+        // broadcast that tells the threads to stop accepting, and the one that lets them end
+        // once the drain is over. Nothing is sent through any of them.
+        let (drain, connections) = bounded::<Infallible>(1);
+        let (stop, stopping) = bounded::<Infallible>(1);
+        let (release, released) = bounded::<Infallible>(1);
+
+        let max_connections =
+            NonZeroUsize::new(MAX_CONNECTIONS.div_ceil(threads.get())).unwrap_or(NonZeroUsize::MIN);
+        let plan = cores::Plan {
+            factory,
+            wrap,
+            executor: Arc::new(AnyExecutor::new(SmolGlobal)),
+            max_connections,
+            io: IoSettings::new(driver, io.recv_ring(max_connections), io.busy_poll)
+                .with_mptcp(io.mptcp),
+            server,
+            tls,
+            http3: http3.zip(http3_port).map(|(http3, port)| cores::Http3Plan {
+                http3,
+                alt_svc: skyzen_core::AltSvc::h3(port),
+            }),
+        };
+        let started = cores::start(plan, bound, &stopping, &drain, &released)?;
+        let running = Self {
+            addr,
+            local_addr,
+            http3_port,
+            threads: started.threads,
+            exited: started.exited,
+            stop: Some(stop),
+            drain: Some(drain),
+            connections,
+            release: Some(release),
+        };
+
+        if let Some(failure) = first_failure(&cores::Cores {
+            threads: started.threads,
+            ready: started.ready,
+            exited: running.exited.clone(),
+        })
+        .await
+        {
+            let _ = running.shutdown(SHUTDOWN_GRACE_PERIOD).await;
+            return Err(failure);
+        }
+
+        info!(
+            threads = running.threads,
+            "Skyzen listening on {listening}{http3_note}"
+        );
+        Ok(running)
+    }
+
+    const fn drain_guard(&self) -> &Sender<Infallible> {
+        self.drain.as_ref().expect("drain guard held while running")
+    }
+
+    async fn shutdown(mut self, grace_period: std::time::Duration) -> Shutdown {
+        drop(self.stop.take());
+        drop(self.drain.take());
+        let severed = drain_connections(&self.connections, grace_period).await;
+        // Nothing that could still send on a serving thread's connection pools is left, or it was
+        // just cut off: the threads may stop their runtimes.
+        drop(self.release.take());
+        let _ = self.exited.recv().await;
+        cleanup_unix_socket(&self.addr);
+        Shutdown { severed }
+    }
+}
+
+impl Drop for RunningCores {
+    fn drop(&mut self) {
+        let was_active = self.stop.is_some() || self.drain.is_some() || self.release.is_some();
+        drop(self.stop.take());
+        drop(self.drain.take());
+        drop(self.release.take());
+        if was_active {
+            cleanup_unix_socket(&self.addr);
+        }
+    }
+}
+
+fn cleanup_unix_socket(addr: &ListenAddr) {
+    // The socket file is ours: left behind it becomes the stale path the next bind has to probe,
+    // and a dead process gets no later chance to clean it up. Already gone is not a failure — the
+    // cleanup goal is met either way.
+    #[cfg(unix)]
+    if let ListenAddr::Unix(path) = addr {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => warn!("Failed to remove unix socket {}: {error}", path.display()),
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = addr;
+}
+
 /// Bind `addr`, start one serving thread per core, and run until `Ctrl+C`, a fatal consumer
 /// report, or the serving threads' own end.
 ///
@@ -1173,121 +1600,43 @@ where
     W: Fn(F::Endpoint) -> Result<A, RuntimeFailure> + Send + Sync + 'static,
     C: ConsumerSet,
 {
-    let ListenerSetup {
-        server,
-        tls,
-        http3,
-        steering,
-        io,
-        driver,
-    } = setup;
     let threads = std::thread::available_parallelism()?;
-    let bound = bind_cores(&addr, threads, steering, &io, http3.as_ref())?;
-    let http3_port = if bound.udp.is_empty() {
-        None
-    } else {
-        bound
-            .sockets
-            .first()
-            .and_then(cores::Socket::tcp_addr)
-            .transpose()?
-            .map(|local| local.port())
-    };
-    let scheme = if tls.is_some() { "https" } else { "http" };
-    let http3_note = http3_port.map_or_else(String::new, |port| format!(" (HTTP/3 on udp/{port})"));
-    let listening = match bound.sockets.first().and_then(cores::Socket::tcp_addr) {
-        Some(local) => format!("{scheme}://{}", local?),
-        None => addr.to_string(),
-    };
+    let running = RunningCores::start(factory, wrap, addr, setup, threads).await?;
+    let queue_consumers = ConsumerChannels::start(consumers, &SmolGlobal, running.drain_guard());
 
-    // A drain token for everything that must finish before the process may stop, and the
-    // broadcast that tells the threads to begin, and the one that lets them end once the drain is
-    // over. Nothing is sent through any of them.
-    let (drain, connections) = bounded::<Infallible>(1);
-    let (stop, stopping) = bounded::<Infallible>(1);
-    let (release, released) = bounded::<Infallible>(1);
-
-    let queue_consumers = ConsumerChannels::start(consumers, &SmolGlobal, &drain);
-
-    let max_connections =
-        NonZeroUsize::new(MAX_CONNECTIONS.div_ceil(threads.get())).unwrap_or(NonZeroUsize::MIN);
-    let plan = cores::Plan {
-        factory,
-        wrap,
-        executor: Arc::new(AnyExecutor::new(SmolGlobal)),
-        max_connections,
-        io: IoSettings::new(driver, io.recv_ring(max_connections), io.busy_poll)
-            .with_mptcp(io.mptcp),
-        server,
-        tls,
-        http3: http3.zip(http3_port).map(|(http3, port)| cores::Http3Plan {
-            http3,
-            alt_svc: skyzen_core::AltSvc::h3(port),
-        }),
-    };
-    let started = cores::start(plan, bound, &stopping, &drain, &released)?;
-
-    let mut failure = first_failure(&started).await;
-
-    if failure.is_none() {
-        info!(
-            threads = started.threads,
-            "Skyzen listening on {listening}{http3_note}"
-        );
-
-        let shutdown_rx = shutdown_signal();
-        let shutdown = shutdown_rx.recv().fuse();
-        let exited = started.exited.recv().fuse();
-        futures_util::pin_mut!(shutdown, exited);
-        loop {
-            futures_util::select! {
-                _ = shutdown => {
-                    info!("Ctrl+C received, stopping the accept loops");
+    let mut failure = None;
+    let shutdown_rx = shutdown_signal();
+    let shutdown = shutdown_rx.recv().fuse();
+    let exited = running.exited.recv().fuse();
+    futures_util::pin_mut!(shutdown, exited);
+    loop {
+        futures_util::select! {
+            _ = shutdown => {
+                info!("Ctrl+C received, stopping the accept loops");
+                break;
+            }
+            report = queue_consumers.fatal_rx.recv().fuse() => {
+                if let Ok(report) = report {
+                    error!(
+                        queue = report.queue.as_str(),
+                        reason = report.reason,
+                        "A declared queue consumer cannot run; stopping"
+                    );
+                    failure = Some(RuntimeFailure::QueueConsumer(report));
                     break;
                 }
-                report = queue_consumers.fatal_rx.recv().fuse() => {
-                    if let Ok(report) = report {
-                        error!(
-                            queue = report.queue.as_str(),
-                            reason = report.reason,
-                            "A declared queue consumer cannot run; stopping"
-                        );
-                        failure = Some(RuntimeFailure::QueueConsumer(report));
-                        break;
-                    }
-                }
-                _ = exited => {
-                    failure = Some(RuntimeFailure::ThreadExited);
-                    break;
-                }
+            }
+            _ = exited => {
+                failure = Some(RuntimeFailure::ThreadExited);
+                break;
             }
         }
     }
 
-    // Tell the consumers to stop polling and the threads to wind down, then release the
-    // coordinator's own handle so only live threads, requests and batches keep the drain channel
-    // open.
+    // Tell the consumers to stop polling before releasing the coordinator's drain guard.
     drop(queue_consumers);
-    drop(stop);
-    drop(drain);
-    let severed = drain_connections(&connections, SHUTDOWN_GRACE_PERIOD).await;
-    // Nothing that could still send on a serving thread's connection pools is left, or it was
-    // just cut off: the threads may stop their runtimes.
-    drop(release);
-
-    // The socket file is ours: left behind it becomes the stale path the next bind has to probe,
-    // and a dead process gets no later chance to clean it up. Already gone is not a failure — the
-    // cleanup goal is met either way.
-    #[cfg(unix)]
-    if let ListenAddr::Unix(path) = &addr {
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => warn!("Failed to remove unix socket {}: {error}", path.display()),
-        }
-    }
-
-    failure.map_or(Ok(Shutdown { severed }), Err)
+    let outcome = running.shutdown(SHUTDOWN_GRACE_PERIOD).await;
+    failure.map_or(Ok(outcome), Err)
 }
 
 /// Bind a filesystem unix socket, removing a leftover only when nothing answers on it.
@@ -2165,5 +2514,180 @@ mod tests {
     fn a_malformed_steering_variable_stops_the_process() {
         let _env = EnvGuard::set_var("SKYZEN_STEERING", "maybe");
         let _ = steering_requested(&["app"]);
+    }
+
+    #[test]
+    fn embedded_serve_returns_error_when_http3_has_no_tls() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::num::NonZeroUsize;
+
+        use super::{serve, NativeServerConfig};
+        use crate::routing::{CreateRouteNode as _, Route};
+
+        futures_lite::future::block_on(async {
+            let config =
+                NativeServerConfig::tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                    .http3(true)
+                    .threads(NonZeroUsize::MIN);
+            let err = serve(config, |_thread| async {
+                Route::new("/".at(|| async { "ok" })).build()
+            })
+            .await
+            .expect_err("HTTP/3 without TLS must fail cleanly");
+            assert_ne!(err.to_string(), "");
+        });
+    }
+
+    #[test]
+    fn embedded_serve_answers_http_and_shuts_down_cleanly() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::num::NonZeroUsize;
+
+        use super::{serve, NativeServerConfig};
+        use crate::routing::{CreateRouteNode as _, Route};
+
+        futures_lite::future::block_on(async {
+            let config =
+                NativeServerConfig::tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                    .threads(NonZeroUsize::MIN);
+            let handle = serve(config, |_thread| async {
+                Route::new("/ping".at(|| async { "pong" })).build()
+            })
+            .await
+            .expect("embedded server starts");
+
+            let addr = handle.local_addr().expect("TCP local_addr");
+            assert_eq!(handle.http3_port(), None);
+            assert_eq!(handle.threads(), 1);
+
+            let mut stream = std::net::TcpStream::connect(addr).expect("connect tcp");
+            stream
+                .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .expect("write request");
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).expect("read reply");
+            assert!(
+                reply.starts_with("HTTP/1.1 200"),
+                "unexpected reply: {reply}"
+            );
+            assert!(reply.ends_with("pong"), "unexpected body: {reply}");
+
+            let shutdown = handle.shutdown().await;
+            assert_eq!(shutdown.severed, 0);
+        });
+    }
+
+    #[cfg(feature = "webtransport")]
+    #[test]
+    fn embedded_serve_drives_http3_webtransport_route_and_shuts_down_cleanly() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::num::NonZeroUsize;
+
+        use bytes::Bytes;
+        use futures_lite::future::zip;
+        use http_kit::{Body, Method, Request, StatusCode};
+        use http_kit_h3::{Client, ClientConfig, Roots};
+        use http_kit_io::{compio::Compio, Datagram as _};
+
+        use super::{serve, NativeServerConfig};
+        use crate::routing::{CreateRouteNode as _, Route};
+        use crate::webtransport::WebTransportError;
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .expect("self-signed cert");
+        let cert_pem = cert.cert.pem().into_bytes();
+        let key_pem = cert.signing_key.serialize_pem().into_bytes();
+
+        let runtime = compio::runtime::Runtime::new().expect("compio runtime");
+        runtime.block_on(async {
+            let config =
+                NativeServerConfig::tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                    .tls_pem(cert_pem.clone(), key_pem)
+                    .http3(true)
+                    .threads(NonZeroUsize::MIN);
+
+            let handle = serve(config, |_thread| async {
+                Route::new((
+                    "/health".at(|| async { "ok" }),
+                    "/wt".wt(|session| async move {
+                        if let Ok((mut send, mut recv)) = session.accept_bi().await {
+                            while let Some(chunk) = recv.read_chunk(64 * 1024).await? {
+                                send.write_chunk(chunk).await?;
+                            }
+                            send.finish().await?;
+                        }
+                        if let Ok(dgram) = session.recv_datagram().await {
+                            session.send_datagram(dgram).await?;
+                        }
+                        Ok::<_, WebTransportError>(())
+                    }),
+                ))
+                .build()
+            })
+            .await
+            .expect("embedded HTTP/3 WebTransport server starts");
+
+            let addr = handle.local_addr().expect("bound addr");
+            let h3_port = handle.http3_port().expect("HTTP/3 UDP port active");
+            assert_eq!(addr.port(), h3_port);
+
+            let io = Compio::default();
+            let udp = io
+                .bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .expect("client udp");
+            let mut client = Client::new(&ClientConfig::new(
+                Roots {
+                    system: false,
+                    pem: vec![cert_pem],
+                },
+                64 * 1024,
+            ))
+            .expect("h3 client");
+            let (send, conn) = client
+                .connect(udp, io, "localhost", addr)
+                .expect("connect HTTP/3 client");
+
+            let flow = async move {
+                let mut req = Request::new(Body::empty());
+                *req.method_mut() = Method::CONNECT;
+                *req.uri_mut() = format!("https://localhost:{h3_port}/wt")
+                    .parse()
+                    .expect("valid uri");
+                let (resp, session) = send
+                    .open_webtransport(req)
+                    .await
+                    .expect("WebTransport session established");
+                assert_eq!(resp.status(), StatusCode::OK);
+
+                let (mut s, mut r) = session.open_bi().await.expect("open bi");
+                s.write_chunk(Bytes::from_static("你好こんにちは안녕하세요".as_bytes()))
+                    .await
+                    .expect("write bi");
+                s.finish().await.expect("finish bi");
+                let echoed = r
+                    .read_chunk(64 * 1024)
+                    .await
+                    .expect("read bi")
+                    .expect("non-empty chunk");
+                assert_eq!(echoed.as_ref(), "你好こんにちは안녕하세요".as_bytes());
+
+                session
+                    .send_datagram(Bytes::from_static(b"wt-dgram"))
+                    .await
+                    .expect("send datagram");
+                let got = session.recv_datagram().await.expect("recv datagram");
+                assert_eq!(got.as_ref(), b"wt-dgram");
+
+                session.close(0, "done");
+                drop(send);
+            };
+            let (conn_res, ()) = zip(conn.run(), flow).await;
+            conn_res.expect("h3 connection clean");
+
+            let shutdown = handle.shutdown().await;
+            assert_eq!(shutdown.severed, 0);
+        });
     }
 }

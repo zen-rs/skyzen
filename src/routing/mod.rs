@@ -145,7 +145,7 @@ use skyzen_core::{
     middleware::{boxed, BoxMiddleware, Dispatch, LocalBoxFuture},
     Error, Extractor, Requirement, Responder,
 };
-#[cfg(feature = "ws")]
+#[cfg(any(feature = "ws", feature = "webtransport"))]
 use std::future::Future;
 
 /// Type alias for dynamically dispatched endpoints stored in the routing tree.

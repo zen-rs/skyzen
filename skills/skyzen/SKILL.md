@@ -236,6 +236,23 @@ When integrating into an existing `tokio`, `smol`, or `compio` process (without 
 - Register sessions with `.wt(|session| async move { ... })` or extract `skyzen::webtransport::WebTransportUpgrade` on a `Method::CONNECT` route (supporting `.protocols([...])` for `wt-available-protocols`/`wt-protocol` negotiation).
 - Shares the HTTP/3 server's UDP port, TLS identity, router, middleware, and per-core `compio` serving threads (`open_bi`/`accept_bi`, `open_uni`/`accept_uni`, `send_datagram`/`recv_datagram`, `close`/`closed`).
 
+### Embedding the Native Server (`rt` feature)
+- Applications that own `main()` (GUI apps, daemons with custom lifecycles, or in-process integration tests) can start Skyzen's full thread-per-core native server (HTTP/1.1, HTTP/2, TLS, HTTP/3, and WebTransport) without `#[skyzen::main]`, `Ctrl+C` takeover, or `process::exit`:
+  ```rust
+  use skyzen::routing::{CreateRouteNode, Route};
+  use skyzen::runtime::native::{serve, NativeServerConfig};
+
+  let config = NativeServerConfig::tcp("127.0.0.1:0".parse()?)
+      .tls_files("cert.pem", "key.pem") // or `.tls_pem(cert_bytes, key_bytes)`
+      .http3(true);
+  let handle = serve(config, |_thread| async {
+      Route::new(("/wt".wt(|session| async move { /* ... */ }))).build()
+  }).await?;
+  let bound = handle.local_addr();
+  let h3_port = handle.http3_port();
+  handle.shutdown().await;
+  ```
+
 ---
 
 ## 6. Maximizing Performance (Native `io_uring` Path)

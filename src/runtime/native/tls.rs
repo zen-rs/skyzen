@@ -25,7 +25,7 @@ use http_kit_io::{
 use skyzen_core::Endpoint;
 use std::net::SocketAddr;
 
-use super::{ListenAddr, RuntimeFailure, TlsFiles};
+use super::{ListenAddr, RuntimeFailure, TlsFiles, TlsIdentity};
 
 /// Why the server cannot terminate TLS.
 #[derive(Debug)]
@@ -155,14 +155,32 @@ pub(super) fn build(
     files: Option<&TlsFiles>,
     addr: &ListenAddr,
 ) -> Result<Option<ServerTls>, RuntimeFailure> {
-    match files {
+    let identity = files.cloned().map(TlsIdentity::Files);
+    build_identity(identity.as_ref(), addr)
+}
+
+/// Turn a [`TlsIdentity`] (PEM file paths or in-memory PEM bytes) into the shared acceptor.
+#[cfg(feature = "server-tls")]
+pub(super) fn build_identity(
+    identity: Option<&TlsIdentity>,
+    addr: &ListenAddr,
+) -> Result<Option<ServerTls>, RuntimeFailure> {
+    match identity {
         None => Ok(None),
         Some(_) if !matches!(addr, ListenAddr::Tcp(_)) => {
             Err(RuntimeFailure::Tls(TlsError::NotTcp))
         }
-        Some(files) => load_tls_acceptor(files)
+        Some(TlsIdentity::Files(files)) => load_tls_acceptor(files)
             .map(Some)
             .map_err(RuntimeFailure::Tls),
+        Some(TlsIdentity::Pem { cert_pem, key_pem }) => load_tls_pem(
+            cert_pem.clone(),
+            key_pem.clone(),
+            std::path::Path::new("<in-memory cert PEM>"),
+            std::path::Path::new("<in-memory key PEM>"),
+        )
+        .map(Some)
+        .map_err(RuntimeFailure::Tls),
     }
 }
 
@@ -174,6 +192,18 @@ pub(super) const fn build(
     _addr: &ListenAddr,
 ) -> Result<Option<ServerTls>, RuntimeFailure> {
     match files {
+        None => Ok(None),
+        Some(_) => Err(RuntimeFailure::Tls(TlsError::FeatureMissing)),
+    }
+}
+
+/// Without `server-tls`, any [`TlsIdentity`] refuses the start cleanly.
+#[cfg(not(feature = "server-tls"))]
+pub(super) const fn build_identity(
+    identity: Option<&TlsIdentity>,
+    _addr: &ListenAddr,
+) -> Result<Option<ServerTls>, RuntimeFailure> {
+    match identity {
         None => Ok(None),
         Some(_) => Err(RuntimeFailure::Tls(TlsError::FeatureMissing)),
     }
@@ -203,8 +233,6 @@ fn pem_error(path: &std::path::Path, error: rustls::pki_types::pem::Error) -> Tl
 /// installed as a process default.
 #[cfg(feature = "server-tls")]
 fn load_tls_acceptor(files: &TlsFiles) -> Result<ServerTls, TlsError> {
-    use rustls::pki_types::{pem::PemObject as _, CertificateDer, PrivateKeyDer};
-
     // Each file is read exactly once: rustls parses these bytes, and with HTTP/3 the same bytes
     // are what QUIC's TLS presents, so the two listeners cannot end up with different identities.
     let read = |path: &std::path::Path| {
@@ -215,13 +243,24 @@ fn load_tls_acceptor(files: &TlsFiles) -> Result<ServerTls, TlsError> {
     };
     let cert_pem = read(&files.cert)?;
     let key_pem = read(&files.key)?;
+    load_tls_pem(cert_pem, key_pem, &files.cert, &files.key)
+}
+
+#[cfg(feature = "server-tls")]
+fn load_tls_pem(
+    cert_pem: Vec<u8>,
+    key_pem: Vec<u8>,
+    cert_label: &std::path::Path,
+    key_label: &std::path::Path,
+) -> Result<ServerTls, TlsError> {
+    use rustls::pki_types::{pem::PemObject as _, CertificateDer, PrivateKeyDer};
 
     let certs = CertificateDer::pem_slice_iter(&cert_pem)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| pem_error(&files.cert, error))?;
+        .map_err(|error| pem_error(cert_label, error))?;
     if certs.is_empty() {
         return Err(TlsError::NoCertificates {
-            path: files.cert.clone(),
+            path: cert_label.to_owned(),
         });
     }
 
@@ -229,10 +268,10 @@ fn load_tls_acceptor(files: &TlsFiles) -> Result<ServerTls, TlsError> {
         Ok(key) => key,
         Err(rustls::pki_types::pem::Error::NoItemsFound) => {
             return Err(TlsError::NoPrivateKey {
-                path: files.key.clone(),
+                path: key_label.to_owned(),
             })
         }
-        Err(error) => return Err(pem_error(&files.key, error)),
+        Err(error) => return Err(pem_error(key_label, error)),
     };
 
     let mut config = rustls::ServerConfig::builder_with_provider(
