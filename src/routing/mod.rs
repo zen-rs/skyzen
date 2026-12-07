@@ -1019,6 +1019,22 @@ impl RouteNode {
         self.at(crate::websocket::session_handler(session))
     }
 
+    /// Attach a WebTransport handler that performs the HTTP/3 Extended `CONNECT`
+    /// upgrade under the current path.
+    #[cfg(feature = "webtransport")]
+    #[must_use]
+    pub fn wt<F, Fut>(self, session: F) -> Self
+    where
+        F: Fn(crate::webtransport::WebTransportSession) -> Fut + Clone + Send + 'static,
+        Fut: Future + 'static,
+        Fut::Output: crate::webtransport::IntoWebTransportOutcome + 'static,
+    {
+        self.on(
+            Method::CONNECT,
+            crate::webtransport::session_handler(session),
+        )
+    }
+
     fn with_handler<H, T, R>(self, method: MethodFilter, handler: H) -> Self
     where
         H: Handler<T, R>,
@@ -1428,6 +1444,21 @@ pub trait CreateRouteNode: Sized {
         Fut::Output: crate::websocket::IntoWebSocketOutcome + 'static,
     {
         self.at(crate::websocket::session_handler(session))
+    }
+
+    /// Attach a WebTransport handler that automatically accepts HTTP/3 Extended
+    /// `CONNECT` upgrades (`:protocol = webtransport`).
+    #[cfg(feature = "webtransport")]
+    fn wt<F, Fut>(self, session: F) -> RouteNode
+    where
+        F: Fn(crate::webtransport::WebTransportSession) -> Fut + Clone + Send + 'static,
+        Fut: Future + 'static,
+        Fut::Output: crate::webtransport::IntoWebTransportOutcome + 'static,
+    {
+        self.on(
+            Method::CONNECT,
+            crate::webtransport::session_handler(session),
+        )
     }
 }
 

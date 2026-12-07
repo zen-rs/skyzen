@@ -452,9 +452,27 @@ where
     request
         .extensions_mut()
         .insert(ConnectionInfo::new(Some(peer), false));
+    if let Some(proto) = request
+        .extensions()
+        .get::<http_kit_h3::ConnectProtocol>()
+        .cloned()
+    {
+        request
+            .extensions_mut()
+            .insert(skyzen_core::upgrade::ConnectProtocol::new(proto.0));
+    }
 
     match endpoint.respond(&mut request).await {
-        Ok(response) => {
+        Ok(mut response) => {
+            #[cfg(feature = "webtransport")]
+            if let Some(on_wt) = response
+                .extensions_mut()
+                .remove::<crate::webtransport::OnWebTransportUpgrade>()
+            {
+                compio::runtime::spawn(on_wt.run()).detach();
+            }
+            #[cfg(not(feature = "webtransport"))]
+            let _ = &mut response;
             tracing::debug!(
                 method = request.method().as_str(),
                 path = request.uri().path(),
@@ -1127,6 +1145,137 @@ mod tests {
             let socket = socket.expect("every Linux thread runs QUIC");
             assert_eq!(read_socket_options(&socket), (50, false));
         }
+    }
+
+    /// `.wt(...)` and `WebTransportUpgrade` serve WebTransport sessions over the HTTP/3 UDP
+    /// endpoint alongside normal routes: bidirectional/unidirectional streams, datagrams,
+    /// subprotocol negotiation, and explicit `501` when invoked without HTTP/3.
+    #[cfg(feature = "webtransport")]
+    #[test]
+    fn webtransport_routes_serve_streams_datagrams_and_protocols() {
+        use crate::webtransport::{
+            WebTransportUpgrade, HEADER_WT_AVAILABLE_PROTOCOLS, HEADER_WT_PROTOCOL,
+        };
+        use futures_lite::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let pki = pki();
+        let serving = Serving::serve(&pki, |_: crate::runtime::ServingThread| async {
+            Route::new((
+                "/wt".wt(|session| async move {
+                    let (mut send, mut recv) = session.accept_bi().await?;
+                    let mut buf = Vec::new();
+                    recv.read_to_end(&mut buf).await?;
+                    send.write_all(&buf).await?;
+                    send.close().await?;
+
+                    let mut uni_in = session.accept_uni().await?;
+                    let mut uni_buf = Vec::new();
+                    uni_in.read_to_end(&mut uni_buf).await?;
+                    let mut uni_out = session.open_uni().await?;
+                    uni_out.write_chunk(Bytes::from(uni_buf)).await?;
+                    uni_out.finish().await?;
+
+                    let dgram = session.recv_datagram().await?;
+                    session.send_datagram(dgram).await?;
+                    let _ = session.closed().await;
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+                }),
+                "/wt-proto".on(Method::CONNECT, |wt: WebTransportUpgrade| async move {
+                    wt.protocols(["chat-v2", "chat-v1"])
+                        .on_upgrade(|session| async move {
+                            let _ = session.closed().await;
+                        })
+                }),
+            ))
+            .build()
+        });
+        let port = serving.addr.port();
+
+        on_compio(async {
+            let io = Compio::default();
+            let socket = io
+                .bind_udp("127.0.0.1:0".parse().unwrap())
+                .await
+                .expect("client udp");
+            let mut h3_client = client(&pki);
+            let (send, conn) = h3_client
+                .connect(socket, io.clone(), "localhost", serving.addr)
+                .expect("h3 connect");
+
+            let flow = async move {
+                let (resp, session) = send
+                    .open_webtransport(request(port, Method::CONNECT, "/wt", Body::empty()))
+                    .await
+                    .expect("open /wt");
+                assert_eq!(resp.status(), StatusCode::OK);
+
+                // Bidirectional stream echo with CJK.
+                let (mut s, mut r) = session.open_bi().await.unwrap();
+                let payload = CJK.concat();
+                s.write_all(payload.as_bytes()).await.unwrap();
+                s.close().await.unwrap();
+                let mut echoed = Vec::new();
+                r.read_to_end(&mut echoed).await.unwrap();
+                assert_eq!(echoed, payload.as_bytes());
+
+                // Unidirectional roundtrip.
+                let mut u_out = session.open_uni().await.unwrap();
+                u_out
+                    .write_chunk(Bytes::from_static(CJK[0].as_bytes()))
+                    .await
+                    .unwrap();
+                u_out.finish().await.unwrap();
+                let mut u_in = session.accept_uni().await.unwrap();
+                let mut u_buf = Vec::new();
+                u_in.read_to_end(&mut u_buf).await.unwrap();
+                assert_eq!(u_buf, CJK[0].as_bytes());
+
+                // Datagram echo.
+                let dgram = Bytes::from_static(CJK[2].as_bytes());
+                session.send_datagram(dgram.clone()).await.unwrap();
+                assert_eq!(session.recv_datagram().await.unwrap(), dgram);
+                session.close(0, "done");
+
+                // Subprotocol negotiation via `WebTransportUpgrade::protocols`.
+                let mut proto_req = request(port, Method::CONNECT, "/wt-proto", Body::empty());
+                proto_req.headers_mut().insert(
+                    http::header::HeaderName::from_static(HEADER_WT_AVAILABLE_PROTOCOLS),
+                    http::header::HeaderValue::from_static("\"other\", \"chat-v1\""),
+                );
+                let (proto_resp, proto_session) = send
+                    .open_webtransport(proto_req)
+                    .await
+                    .expect("open /wt-proto");
+                assert_eq!(proto_resp.status(), StatusCode::OK);
+                assert_eq!(
+                    proto_resp
+                        .headers()
+                        .get(HEADER_WT_PROTOCOL)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("\"chat-v1\"")
+                );
+                proto_session.close(0, "");
+                drop(send);
+            };
+            let (conn_res, ()) = zip(conn.run(), flow).await;
+            conn_res.expect("h3 connection clean");
+        });
+
+        serving.stop();
+    }
+
+    /// Calling a `.wt` route outside an HTTP/3 WebTransport upgrade returns `501 Not Implemented`.
+    #[cfg(feature = "webtransport")]
+    #[test]
+    fn webtransport_without_http3_returns_not_implemented() {
+        let plain_router = Route::new(("/wt".wt(|_| async {}),)).build();
+        let mut req = Request::new(Body::empty());
+        *req.method_mut() = Method::CONNECT;
+        *req.uri_mut() = "/wt".parse().unwrap();
+        req.extensions_mut()
+            .insert(skyzen_core::upgrade::ConnectProtocol::new("webtransport"));
+        let err = smol::block_on(plain_router.go(req)).expect_err("upgrade unavailable");
+        assert_eq!(err.status(), StatusCode::NOT_IMPLEMENTED);
     }
 }
 

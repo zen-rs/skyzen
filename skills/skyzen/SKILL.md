@@ -35,6 +35,7 @@ Skyzen is a router-first Rust HTTP framework with portable infrastructure (`skyz
               "/users".at(list_users),
           )),
           "/ws".ws(ws_handler),                        // HTTP/1.1 upgrade, H2 RFC 8441, and WASM
+          "/wt".wt(wt_handler),                        // HTTP/3 WebTransport (`webtransport` feature)
       ))
       .fallback(not_found)
       .method_not_allowed(wrong_method)                // can extract `AllowedMethods`
@@ -226,6 +227,14 @@ When integrating into an existing `tokio`, `smol`, or `compio` process (without 
   ```
 - Binds UDP on the exact same port as TCP using the same PEM pair, advertises `Alt-Svc` on TLS responses, and spawns one QUIC endpoint per serving thread on `SO_REUSEPORT` platforms (Linux/Android; first thread only elsewhere). Passing `--http3` makes any start unable to serve QUIC (missing feature, no TLS, `unix:`, serverless host, UDP bind failure) fail immediately.
 - **OpenSSL conflict:** On targets where `native-tls` links OpenSSL (Linux, BSD — everything except Apple and Windows), combining `http3` with `tls-native-tls` is a compile error because quiche's BoringSSL exports the same `SSL_*` symbols. Always use `tls-rustls` for database TLS when `http3` is enabled.
+
+### WebTransport (`webtransport` feature)
+- Enable `webtransport` (implies `http3` on native targets; compiles cleanly on `wasm32` where upgrade requests return `501 Not Implemented`):
+  ```toml
+  skyzen = { version = "0.6", features = ["webtransport"] }
+  ```
+- Register sessions with `.wt(|session| async move { ... })` or extract `skyzen::webtransport::WebTransportUpgrade` on a `Method::CONNECT` route (supporting `.protocols([...])` for `wt-available-protocols`/`wt-protocol` negotiation).
+- Shares the HTTP/3 server's UDP port, TLS identity, router, middleware, and per-core `compio` serving threads (`open_bi`/`accept_bi`, `open_uni`/`accept_uni`, `send_datagram`/`recv_datagram`, `close`/`closed`).
 
 ---
 
