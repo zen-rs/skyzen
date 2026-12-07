@@ -191,3 +191,11 @@ pub mod websocket;
 pub use websocket::{
     WebSocket, WebSocketMessage, WebSocketReceiver, WebSocketSender, WebSocketUpgrade,
 };
+
+#[cfg(feature = "webtransport")]
+pub mod webtransport;
+#[cfg(feature = "webtransport")]
+pub use webtransport::{
+    RecvStream as WebTransportRecvStream, SendStream as WebTransportSendStream,
+    WebTransportSession, WebTransportUpgrade,
+};

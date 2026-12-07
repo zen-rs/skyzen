@@ -398,6 +398,9 @@ proxy = ["dep:zenwave"]
 # certificate and key; the TLS responses advertise it with `Alt-Svc`. `--http3` or
 # `SKYZEN_HTTP3` additionally makes a start where it cannot be served an error.
 http3 = ["server-tls", "dep:http-kit-h3"]
+# WebTransport over HTTP/3 (`skyzen::webtransport`, `.wt(...)`). Implies `http3` on native
+# targets; on wasm32 the router types compile unchanged and upgrade requests return `501`.
+webtransport = ["http-kit/wt", "http3"]
 # The `lambda` feature lets `#[skyzen::main]` serve AWS Lambda invocations.
 # Nothing in an application changes: the runtime detects `AWS_LAMBDA_RUNTIME_API` and hands over
 # to the adapter instead of binding a listener. Without it, a binary that finds itself inside

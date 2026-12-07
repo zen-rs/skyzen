@@ -336,20 +336,27 @@ impl Router {
                     }
                     FallbackKind::ExtendedConnect => {
                         #[cfg(not(target_arch = "wasm32"))]
-                        if response.status().is_success()
-                            && response
+                        {
+                            let upgraded = response
                                 .extensions()
                                 .get::<skyzen_core::upgrade::OnUpgrade>()
-                                .is_none()
-                        {
-                            let allow = AllowedMethods(allow_on_unupgraded_connect);
-                            return match &self.inner.method_not_allowed {
-                                Some(endpoint) => {
-                                    request.extensions_mut().insert(allow);
-                                    endpoint.respond(request).await
-                                }
-                                None => Ok(method_not_allowed_response(&allow)),
-                            };
+                                .is_some();
+                            #[cfg(feature = "webtransport")]
+                            let upgraded = upgraded
+                                || response
+                                    .extensions()
+                                    .get::<crate::webtransport::OnWebTransportUpgrade>()
+                                    .is_some();
+                            if response.status().is_success() && !upgraded {
+                                let allow = AllowedMethods(allow_on_unupgraded_connect);
+                                return match &self.inner.method_not_allowed {
+                                    Some(endpoint) => {
+                                        request.extensions_mut().insert(allow);
+                                        endpoint.respond(request).await
+                                    }
+                                    None => Ok(method_not_allowed_response(&allow)),
+                                };
+                            }
                         }
                         #[cfg(target_arch = "wasm32")]
                         let _ = allow_on_unupgraded_connect;
