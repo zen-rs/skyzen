@@ -57,5 +57,6 @@ allow-git = [
     "https://github.com/lexoliu/executor-core",
     "https://github.com/lexoliu/quiche",
     "https://github.com/zen-rs/http-kit",
+    "https://github.com/zen-rs/zenpath",
     "https://github.com/zen-rs/zenwave",
 ]

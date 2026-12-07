@@ -1587,7 +1587,7 @@ mod tests {
         .expect("create MPTCP client socket");
         created.socket.set_nonblocking(false).unwrap();
         created.socket.connect(&addr.into()).expect("mptcp connect");
-        let mptcp_body = exchange(created.socket.into());
+        let mptcp_body = exchange(std::net::TcpStream::from(created.socket));
         assert!(mptcp_body.starts_with("skyzen-"), "{mptcp_body}");
 
         serving.stop();
