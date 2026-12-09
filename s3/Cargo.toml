@@ -10,7 +10,7 @@ keywords = ["s3", "object-storage", "skyzen", "services"]
 categories = ["web-programming::http-server", "database"]
 
 [dependencies]
-skyzen-services = { path = "../services", version = "0.4.1", default-features = false }
+skyzen-services.workspace = true
 # The SDK's I/O: `skyzen_aws::sdk` sends requests on zenwave's runtime-neutral native backend and
 # runs the SDK's timers on async-io, so no tokio context is needed. No service of `skyzen-aws` is
 # wanted, only that module.

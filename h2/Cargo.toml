@@ -16,6 +16,7 @@ default = ["fs"]
 fs = ["http-kit-h2/fs"]
 
 [dependencies]
+# Public server traits and HTTP/2 primitives from `skyzen-core` and `http-kit` 0.9.
 skyzen-core.workspace = true
 bytes = { version = "1.11", default-features = false }
 http-kit.workspace = true

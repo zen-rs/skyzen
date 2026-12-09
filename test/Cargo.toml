@@ -11,7 +11,7 @@ categories = ["web-programming::http-server", "development-tools::testing"]
 
 [dependencies]
 skyzen-core.workspace = true
-skyzen-services = { path = "../services", version = "0.4.1", default-features = false }
+skyzen-services.workspace = true
 http-kit.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
