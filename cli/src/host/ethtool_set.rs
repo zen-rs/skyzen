@@ -557,7 +557,10 @@ pub async fn set_feature(nic: &str, feature: &str, enable: bool) -> Result<Vec<F
 
         let mut unapplied = Vec::new();
         while let Some(response) = responses.next().await {
-            let response = response.context("decoding ETHTOOL_MSG_FEATURES_SET reply failed")?;
+            let response = anyhow::Context::context(
+                response,
+                "decoding ETHTOOL_MSG_FEATURES_SET reply failed",
+            )?;
             let (header, payload) = response.into_parts();
             match payload {
                 NetlinkPayload::InnerMessage(reply) => unapplied.extend(reply.payload.wanted),
@@ -651,7 +654,8 @@ pub async fn set_data_split(nic: &str, enable: bool) -> Result<()> {
             .context("sending ETHTOOL_MSG_RINGS_SET failed")?);
 
         while let Some(response) = responses.next().await {
-            let response = response.context("decoding ETHTOOL_MSG_RINGS_SET reply failed")?;
+            let response =
+                anyhow::Context::context(response, "decoding ETHTOOL_MSG_RINGS_SET reply failed")?;
             let (header, payload) = response.into_parts();
             match payload {
                 NetlinkPayload::Error(err) => {
