@@ -7,7 +7,7 @@
 //! Not `.dev.vars`: it is generated into `.skyzen/gen/`, which is ignored whole, and nothing puts
 //! one in the project root any more.
 
-use anyhow::Result;
+use crate::error::{bail, Result};
 use std::{
     path::Path,
     process::{Command, Stdio},
@@ -49,7 +49,7 @@ pub fn ensure(root: &Path) -> Result<Vec<String>> {
             .map(|name| format!("`{name}`"))
             .collect::<Vec<_>>()
             .join(", ");
-        anyhow::bail!(
+        bail!(
             "{names} tracked by git. Remove from the index (`git rm --cached -- {names}`) and \
              keep the name in .gitignore so the secret never reaches the remote."
         );

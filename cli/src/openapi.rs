@@ -8,8 +8,10 @@
 //! The page is then a local file. Scalar renders an embedded document just as happily as a fetched
 //! one, so there is nothing here to serve and nothing to shut down.
 
-use crate::{output, providers};
-use anyhow::{bail, Context, Result};
+use crate::{
+    error::{bail, Result, ResultExt as _},
+    output, providers,
+};
 use askama::Template;
 use std::path::Path;
 

@@ -9,7 +9,7 @@
 //! Wire encoding and reply parsing live outside `#[cfg(target_os = "linux")]` so unit tests check
 //! the exact netlink wire bytes on every host OS; only the socket operations are Linux-only.
 
-use anyhow::Result;
+use crate::error::{bail, CliError, Result};
 use netlink_packet_core::{
     parse_string, parse_u32, DecodeError, Emitable, ErrorContext as _, Nla, NlasIterator,
     ParseableParametrized, NLA_F_NESTED,
@@ -112,7 +112,7 @@ const fn nla_len(value_len: usize) -> usize {
 /// Validate an interface name before putting it into `ETHTOOL_A_HEADER_DEV_NAME`.
 fn validate_iface_name(iface_name: &str) -> Result<()> {
     if iface_name.is_empty() || iface_name.len() >= ALTIFNAMSIZ || iface_name.contains('\0') {
-        anyhow::bail!("`{iface_name}` is not a valid interface name");
+        bail!("`{iface_name}` is not a valid interface name");
     }
     Ok(())
 }
@@ -132,7 +132,11 @@ fn build_feature_set(
     let bit = changeable
         .iter()
         .find(|bit| !feature.is_empty() && bit.name == feature && bit.value)
-        .ok_or_else(|| anyhow::anyhow!("`{feature}` is not a feature `{iface_name}` can change"))?;
+        .ok_or_else(|| {
+            CliError::message(format!(
+                "`{feature}` is not a feature `{iface_name}` can change"
+            ))
+        })?;
     Ok(FeatureSetMessage {
         iface_name: Some(iface_name.to_owned()),
         bitset_size,
@@ -534,7 +538,7 @@ impl ParseableParametrized<[u8], GenlHeader> for RingSetMessage {
 /// error or unexpected reply.
 #[cfg(target_os = "linux")]
 pub async fn set_feature(nic: &str, feature: &str, enable: bool) -> Result<Vec<FeatureBit>> {
-    use anyhow::Context as _;
+    use crate::error::ResultExt;
     use futures_util::StreamExt as _;
     use netlink_packet_core::{NetlinkMessage, NetlinkPayload, NLM_F_ACK, NLM_F_REQUEST};
     use netlink_packet_generic::GenlMessage;
@@ -553,22 +557,21 @@ pub async fn set_feature(nic: &str, feature: &str, enable: bool) -> Result<Vec<F
             .handle
             .request(nl_msg)
             .await
+            .map_err(CliError::netlink)
             .context("sending ETHTOOL_MSG_FEATURES_SET failed")?);
 
         let mut unapplied = Vec::new();
         while let Some(response) = responses.next().await {
-            let response = anyhow::Context::context(
-                response,
-                "decoding ETHTOOL_MSG_FEATURES_SET reply failed",
-            )?;
+            let response =
+                ResultExt::context(response, "decoding ETHTOOL_MSG_FEATURES_SET reply failed")?;
             let (header, payload) = response.into_parts();
             match payload {
                 NetlinkPayload::InnerMessage(reply) => unapplied.extend(reply.payload.wanted),
                 NetlinkPayload::Error(err) => {
-                    return Err(anyhow::Error::new(err.to_io()).context("netlink error"));
+                    return Err(CliError::from(err.to_io()).context("netlink error"));
                 }
                 other => {
-                    anyhow::bail!(
+                    bail!(
                         "unexpected netlink payload in ETHTOOL_MSG_FEATURES_SET reply: {:?}",
                         NetlinkMessage::new(header, other)
                     );
@@ -588,7 +591,7 @@ async fn changeable_features(
     handle: &mut ethtool::EthtoolHandle,
     nic: &str,
 ) -> Result<(u32, Vec<FeatureBit>)> {
-    use anyhow::Context as _;
+    use crate::error::ResultExt as _;
     use futures_util::StreamExt as _;
 
     let mut replies = std::pin::pin!(handle
@@ -610,7 +613,7 @@ async fn changeable_features(
         format!("kernel returned no ETHTOOL_A_FEATURES_HW for interface `{nic}`")
     })?;
     let ethtool::EthtoolBitsetValue::Bits(bits) = bitset.value else {
-        anyhow::bail!(
+        bail!(
             "kernel returned compact ETHTOOL_A_FEATURES_HW bitset for `{nic}`, which carries no \
              feature names"
         );
@@ -634,7 +637,7 @@ async fn changeable_features(
 /// netlink socket fails, or the kernel returns a netlink error or unexpected reply.
 #[cfg(target_os = "linux")]
 pub async fn set_data_split(nic: &str, enable: bool) -> Result<()> {
-    use anyhow::Context as _;
+    use crate::error::ResultExt;
     use futures_util::StreamExt as _;
     use netlink_packet_core::{NetlinkMessage, NetlinkPayload, NLM_F_ACK, NLM_F_REQUEST};
     use netlink_packet_generic::GenlMessage;
@@ -651,18 +654,19 @@ pub async fn set_data_split(nic: &str, enable: bool) -> Result<()> {
             .handle
             .request(nl_msg)
             .await
+            .map_err(CliError::netlink)
             .context("sending ETHTOOL_MSG_RINGS_SET failed")?);
 
         if let Some(response) = responses.next().await {
             let response =
-                anyhow::Context::context(response, "decoding ETHTOOL_MSG_RINGS_SET reply failed")?;
+                ResultExt::context(response, "decoding ETHTOOL_MSG_RINGS_SET reply failed")?;
             let (header, payload) = response.into_parts();
             match payload {
                 NetlinkPayload::Error(err) => {
-                    return Err(anyhow::Error::new(err.to_io()).context("netlink error"));
+                    return Err(CliError::from(err.to_io()).context("netlink error"));
                 }
                 other => {
-                    anyhow::bail!(
+                    bail!(
                         "unexpected netlink payload in ETHTOOL_MSG_RINGS_SET reply: {:?}",
                         NetlinkMessage::new(header, other)
                     );

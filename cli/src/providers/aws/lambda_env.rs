@@ -11,11 +11,11 @@
 //! mentioned it.
 
 use crate::{
+    error::{CliError, Result, ResultExt as _},
     output,
     providers::{secrets::Delivery, Task},
     runtime::block_on,
 };
-use anyhow::{Context, Result};
 use aws_sdk_lambda::{client::Waiters as _, types::Environment, Client};
 use std::{collections::BTreeMap, time::Duration};
 
@@ -62,6 +62,7 @@ impl Task for LambdaEnvironment {
                 .function_name(&self.function)
                 .wait(UPDATE_TIMEOUT)
                 .await
+                .map_err(CliError::aws)
                 .with_context(|| {
                     format!(
                         "Lambda function `{}` did not finish updating within {} seconds",
@@ -83,6 +84,7 @@ impl Task for LambdaEnvironment {
                 )
                 .send()
                 .await
+                .map_err(CliError::aws)
                 .with_context(|| {
                     format!(
                         "failed to set the environment of Lambda function `{}`",
@@ -158,6 +160,7 @@ async fn existing_variables(client: &Client, function: &str) -> Result<BTreeMap<
         .function_name(function)
         .send()
         .await
+        .map_err(CliError::aws)
         .with_context(|| {
             format!("failed to read the configuration of Lambda function `{function}`")
         })?;

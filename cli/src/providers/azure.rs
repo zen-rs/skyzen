@@ -13,6 +13,7 @@ mod bundle;
 
 use crate::{
     environment::{self, VariableKind},
+    error::{bail, Result, ResultExt as _},
     output,
     project::Project,
     providers::{
@@ -20,7 +21,6 @@ use crate::{
         ProviderPlan, RunMode, SecretAction, Step, Task,
     },
 };
-use anyhow::{Context, Result};
 use app_settings::{AppSettingNames, AppSettings, FunctionApp};
 use skyzen_manifest::{AzureSection, Manifest};
 use std::{
@@ -130,7 +130,7 @@ fn secret_step(action: &SecretAction, manifest: &Manifest, config: &AzureSection
             let resolved = prepare_child_environment(manifest, VariableKind::ALL)?.resolved;
             let delivery = Delivery::from_resolved(&resolved);
             if delivery.is_empty() {
-                anyhow::bail!(
+                bail!(
                     "there is nothing to push: Skyzen.toml declares no [[secret]] and no native \
                      wiring variable"
                 );
@@ -164,7 +164,7 @@ fn non_bundling_command(
                 stdin: CommandStdin::Inherit,
             })
         }
-        other => anyhow::bail!(
+        other => bail!(
             "`skyzen {}` has no Azure implementation{}",
             super::action_name(other),
             unsupported_hint(other)
@@ -301,12 +301,12 @@ impl Task for HandlerBuild {
             .status()
             .context("failed to launch cargo")?;
         if !status.success() {
-            anyhow::bail!("cargo build failed with status {status}");
+            bail!("cargo build failed with status {status}");
         }
 
         let artifact = self.artifact_path();
         if !artifact.exists() {
-            anyhow::bail!(
+            bail!(
                 "the build produced no binary at {}; does the package define a [[bin]] target?",
                 artifact.display()
             );
@@ -356,7 +356,7 @@ fn ensure_runs_on_linux(artifact: &Path, target: Option<&str>, require: bool) ->
     );
 
     if require {
-        anyhow::bail!(
+        bail!(
             "{} is not a Linux executable{}, so the Function App could not run it; {remedy}",
             artifact.display(),
             target.map_or_else(String::new, |target| format!(" (built for {target})"))
@@ -599,7 +599,10 @@ mod tests {
         .expect_err("the published handler would panic at startup");
 
         assert!(
-            format!("{error:#}").contains("SKYZEN_TEST_AZURE_UNSET_SECRET"),
+            error
+                .chain()
+                .to_string()
+                .contains("SKYZEN_TEST_AZURE_UNSET_SECRET"),
             "{error}"
         );
     }
@@ -667,7 +670,7 @@ mod tests {
         std::fs::write(&mach_o, [0xcf, 0xfa, 0xed, 0xfe, 0x0c]).expect("write");
 
         let error = ensure_runs_on_linux(&mach_o, None, true).expect_err("not publishable");
-        let rendered = format!("{error:#}");
+        let rendered = error.chain().to_string();
         assert!(rendered.contains("not a Linux executable"), "{rendered}");
         assert!(
             rendered.contains("rustup target add x86_64-unknown-linux-musl"),

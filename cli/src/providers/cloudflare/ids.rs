@@ -4,8 +4,10 @@
 //! `Skyzen.toml` leaves them unset until `skyzen provision` fills them in. R2 buckets and queues
 //! are addressed by name, so they need creating but never a write-back.
 
-use crate::providers::cloudflare::wrangler::IdPolicy;
-use anyhow::Result;
+use crate::{
+    error::{bail, Result},
+    providers::cloudflare::wrangler::IdPolicy,
+};
 
 /// The kinds of Cloudflare resource Skyzen can provision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -133,7 +135,7 @@ pub fn resolve(id: Option<&str>, slot: &Slot, policy: IdPolicy) -> Result<String
 
     match policy {
         IdPolicy::LocalPlaceholder => Ok(slot.local_placeholder()),
-        IdPolicy::RequireProvisioned => anyhow::bail!(
+        IdPolicy::RequireProvisioned => bail!(
             "the {} bound as `{}` has no id in Skyzen.toml. Run `skyzen provision --provider cloudflare` \
              to create it, or paste an existing id.",
             slot.kind.label(),

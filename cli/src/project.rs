@@ -3,7 +3,7 @@
 //! One place asks cargo, so the dependency check, the wasm artifact path and the wasm-bindgen
 //! agreement check all agree about which package they are talking about.
 
-use anyhow::{Context, Result};
+use crate::error::{bail, Result, ResultExt as _};
 use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
@@ -36,7 +36,7 @@ impl Project {
     pub fn load(root_dir: &Path) -> Result<Self> {
         let manifest_path = root_dir.join("Cargo.toml");
         if !manifest_path.exists() {
-            anyhow::bail!(
+            bail!(
                 "missing Cargo.toml at project root {}; skyzen operates on a Rust package",
                 root_dir.display()
             );
@@ -128,12 +128,12 @@ impl Project {
         let first = binaries.next().map(|target| target.name.as_str());
         match (first, binaries.next()) {
             (Some(name), None) => Ok(name),
-            (Some(_), Some(_)) => anyhow::bail!(
+            (Some(_), Some(_)) => bail!(
                 "{} defines more than one [[bin]] target; a deployment runs exactly one binary, \
                  so name it in the manifest or split the package",
                 self.manifest_path.display()
             ),
-            (None, _) => anyhow::bail!(
+            (None, _) => bail!(
                 "{} defines no [[bin]] target; a server or function deployment needs an executable",
                 self.manifest_path.display()
             ),
@@ -173,7 +173,7 @@ impl Project {
         match versions.len() {
             0 => Ok(None),
             1 => Ok(versions.pop()),
-            _ => anyhow::bail!(
+            _ => bail!(
                 "the dependency graph for {target} contains {} versions of `{crate_name}` ({}); \
                  unify them before building",
                 versions.len(),
@@ -198,7 +198,7 @@ fn run_metadata(root_dir: &Path, manifest_path: &Path, extra: &[&str]) -> Result
         .context("failed to launch cargo metadata")?;
 
     if !output.status.success() {
-        anyhow::bail!(
+        bail!(
             "cargo metadata failed for {} (arguments: {})",
             manifest_path.display(),
             extra.join(" ")

@@ -6,10 +6,11 @@
 //! and rebind the port.
 
 use crate::{
-    environment, output,
+    environment,
+    error::{Result, ResultExt as _},
+    output,
     providers::{self, CommandPlan, RunMode, Task},
 };
-use anyhow::{Context, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify_debouncer_full::{
     new_debouncer,
@@ -166,7 +167,7 @@ fn on_change(supervision: &Supervision<'_>, child: &mut SupervisedChild) -> Resu
             // A rebuild failure is a compile error the user is about to fix, not a reason to stop
             // supervising: wrangler keeps serving the previous bundle until the next success.
             if let Err(error) = plan.run() {
-                output::warn(format!("rebuild failed: {error:#}"));
+                output::warn(format!("rebuild failed: {}", error.chain()));
             }
         }
     }
@@ -223,9 +224,10 @@ fn build_ignore_matcher(root: &Path) -> Result<Gitignore> {
     let mut builder = GitignoreBuilder::new(root);
     let gitignore_path = root.join(".gitignore");
     if gitignore_path.exists() {
-        builder
-            .add(&gitignore_path)
-            .with_context(|| format!("failed to load {}", gitignore_path.display()))?;
+        if let Some(error) = builder.add(&gitignore_path) {
+            return Err(error)
+                .with_context(|| format!("failed to load {}", gitignore_path.display()));
+        }
     }
 
     for pattern in ["target", ".git", ".skyzen", "node_modules", "dist"] {
@@ -337,6 +339,23 @@ mod tests {
                 "{ignored} should be ignored"
             );
         }
+        assert!(!ignore
+            .matched_path_or_any_parents(dir.path().join("src/main.rs"), false)
+            .is_ignore());
+    }
+
+    #[test]
+    fn a_valid_gitignore_is_loaded_and_honored() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join(".gitignore"), "generated/\n*.tmp\n")
+            .expect("write .gitignore");
+        let ignore = build_ignore_matcher(dir.path()).expect("valid .gitignore loads");
+        assert!(ignore
+            .matched_path_or_any_parents(dir.path().join("generated/out.rs"), false)
+            .is_ignore());
+        assert!(ignore
+            .matched_path_or_any_parents(dir.path().join("scratch.tmp"), false)
+            .is_ignore());
         assert!(!ignore
             .matched_path_or_any_parents(dir.path().join("src/main.rs"), false)
             .is_ignore());

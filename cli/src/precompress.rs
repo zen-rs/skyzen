@@ -16,9 +16,11 @@ use std::{
     time::SystemTime,
 };
 
-use anyhow::{Context, Result};
-
-use crate::{output, providers::Task};
+use crate::{
+    error::{ensure, Result, ResultExt as _},
+    output,
+    providers::Task,
+};
 
 /// The codings, as the file suffix the server looks for.
 const CODINGS: [Coding; 3] = [Coding::Brotli, Coding::Zstd, Coding::Gzip];
@@ -106,7 +108,7 @@ impl Task for Precompress {
     fn run(&self) -> Result<()> {
         let mut files = Vec::new();
         for directory in &self.directories {
-            anyhow::ensure!(
+            ensure!(
                 directory.is_dir(),
                 "[static_files] precompress names {}, which is not a directory",
                 directory.display()

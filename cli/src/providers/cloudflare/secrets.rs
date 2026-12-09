@@ -11,12 +11,12 @@
 
 use crate::{
     environment::{self, ResolvedVariables, VariableKind},
+    error::{bail, Result, ResultExt as _},
     providers::{
         resolve_variables, run_command, CommandPlan, CommandStdin, FileContents, GeneratedFile,
         Step, Task,
     },
 };
-use anyhow::{Context, Result};
 use askama::Template;
 use regex::Regex;
 use secrecy::SecretString;
@@ -375,7 +375,7 @@ impl SeedSecretsStoreSecret {
                 if is_empty_listing(&stdout) || is_empty_listing(&stderr) {
                     return Ok(None);
                 }
-                anyhow::bail!(
+                bail!(
                     "`{}` failed:\n{}",
                     listing.display(),
                     if stderr.trim().is_empty() {
@@ -445,7 +445,7 @@ fn parse_secret_rows(text: &str) -> Result<Vec<SecretRow>> {
     };
     let column = |title: &str| header.iter().position(|cell| cell == title);
     let (Some(name), Some(id)) = (column("Name"), column("ID")) else {
-        anyhow::bail!(
+        bail!(
             "`wrangler secrets-store secret list` printed a table with no `Name` and `ID` \
              columns, so Skyzen cannot tell whether the secret already exists:\n{}",
             text.trim()
@@ -501,7 +501,7 @@ fn quote_dotenv_value(value: &str) -> Result<String> {
     if !value.contains(['"', '\\']) {
         return Ok(format!("\"{value}\""));
     }
-    anyhow::bail!(
+    bail!(
         "the value holds a single quote together with a double quote or a backslash, and \
          wrangler's `.dev.vars` reader has no escape that survives that round trip. Use a value \
          without that combination for local development; the deployed value is unaffected."

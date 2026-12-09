@@ -4,16 +4,16 @@
 #[cfg(target_os = "linux")]
 mod systemd;
 
+#[cfg(target_os = "linux")]
+use crate::error::ResultExt as _;
 use crate::{
     environment::VariableKind,
+    error::{bail, Result},
     project::Project,
     providers::{
         prepare_child_environment, Action, CommandPlan, CommandStdin, ProviderPlan, RunMode, Step,
     },
 };
-#[cfg(target_os = "linux")]
-use anyhow::Context as _;
-use anyhow::Result;
 use skyzen_manifest::Manifest;
 
 /// The plan of `skyzen deploy --provider native`: bring this host to `[native.linux]`, install
@@ -39,7 +39,7 @@ pub fn deploy(manifest: &Manifest, project: &Project, dry_run: bool) -> Result<P
     let name = project.binary_target_name()?;
     let binary = project.target_directory().join("release").join(name);
     if !binary.is_file() {
-        anyhow::bail!(
+        bail!(
             "{} does not exist; build it first with `skyzen build --provider native --release`",
             binary.display()
         );
@@ -126,7 +126,7 @@ pub fn deploy(manifest: &Manifest, project: &Project, dry_run: bool) -> Result<P
 /// Always.
 #[cfg(not(target_os = "linux"))]
 pub fn deploy(_manifest: &Manifest, _project: &Project, _dry_run: bool) -> Result<ProviderPlan> {
-    anyhow::bail!(
+    bail!(
         "`skyzen deploy --provider native` installs a systemd service on the Linux host it \
          runs on; this machine runs {}",
         std::env::consts::OS
@@ -167,7 +167,7 @@ fn ensure_reachable(path: &std::path::Path, executable: bool) -> Result<()> {
     };
     for ancestor in path.ancestors().skip(1) {
         if mode(ancestor)? & OTHERS_EXECUTE == 0 {
-            anyhow::bail!(
+            bail!(
                 "{} is not searchable by other users, so the service's transient user cannot \
                  reach {}; `chmod o+x {}` or deploy from a directory others can reach",
                 ancestor.display(),
@@ -182,7 +182,7 @@ fn ensure_reachable(path: &std::path::Path, executable: bool) -> Result<()> {
         OTHERS_EXECUTE
     };
     if mode(path)? & needed != needed {
-        anyhow::bail!(
+        bail!(
             "{} is not {} by other users, so the service's transient user cannot use it",
             path.display(),
             if executable {
@@ -250,7 +250,7 @@ pub fn prepare(action: &Action, manifest: &Manifest) -> Result<ProviderPlan> {
             }
             (args, RunMode::Once)
         }
-        other => anyhow::bail!(
+        other => bail!(
             "`skyzen {}` has no native implementation",
             super::action_name(other)
         ),

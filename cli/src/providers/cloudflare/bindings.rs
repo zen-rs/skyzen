@@ -8,7 +8,7 @@
 //! tell a terminated invocation (which never ran its `finally`) apart from a
 //! suspended one.
 
-use anyhow::{bail, Context, Result};
+use crate::error::{bail, Result, ResultExt as _};
 use regex::Regex;
 use std::fmt::Write as _;
 

@@ -6,8 +6,10 @@
 //! `wrangler.toml` that failed to parse; going through serde removes that class of bug entirely
 //! and turns a renamed field into a compile error.
 
-use crate::providers::cloudflare::ids;
-use anyhow::{Context, Result};
+use crate::{
+    error::{bail, CliError, Result, ResultExt as _},
+    providers::cloudflare::ids,
+};
 use serde::Serialize;
 use skyzen_manifest::{deep_merge, CloudflareSection};
 use std::{
@@ -115,7 +117,7 @@ fn worker_name(config: &CloudflareSection, root_dir: &Path) -> String {
 fn to_table<T: Serialize>(value: &T) -> Result<toml::Table> {
     match toml::Value::try_from(value).context("failed to serialize the wrangler configuration")? {
         toml::Value::Table(table) => Ok(table),
-        other => anyhow::bail!("the wrangler configuration serialized to {other}, not a table"),
+        other => bail!("the wrangler configuration serialized to {other}, not a table"),
     }
 }
 
@@ -131,8 +133,8 @@ fn section_config(
         .map(str::trim)
         .filter(|date| !date.is_empty())
         .ok_or_else(|| {
-            anyhow::anyhow!(
-                "cloudflare.compatibility_date is required (example: compatibility_date = \"2025-02-01\")"
+            CliError::message(
+                "cloudflare.compatibility_date is required (example: compatibility_date = \"2025-02-01\")",
             )
         })?
         .to_owned();

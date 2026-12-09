@@ -11,8 +11,10 @@
 //! `Skyzen.toml` when the CLI reads it, which is deploy-time interpolation and not the runtime
 //! environment of the deployed process: `#[skyzen::main]` does not expand them.
 
-use crate::{output, secret_files};
-use anyhow::{Context, Result};
+use crate::{
+    error::{bail, Result, ResultExt as _},
+    output, secret_files,
+};
 use askama::Template;
 use secrecy::{ExposeSecret, SecretString};
 use skyzen_manifest::{InterpolateError, Manifest, SkyzenManifest, VarName, WiringEnvVar};
@@ -240,7 +242,7 @@ impl Environment {
             .map(|variable| format!("  {} (declared by {})", variable.name, variable.declared_by))
             .collect::<Vec<_>>()
             .join("\n");
-        anyhow::bail!(
+        bail!(
             "Skyzen.toml declares environment variables that are not set and are in no .env file:\n\
              {details}\n\
              Set them in the environment, or add them to .env (see .env.example)."

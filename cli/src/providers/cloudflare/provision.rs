@@ -6,10 +6,10 @@
 //! comments.
 
 use crate::{
+    error::{bail, Result, ResultExt as _},
     output,
     providers::cloudflare::ids::{is_provisioned, ResourceKind, Slot},
 };
-use anyhow::{Context, Result};
 use regex::Regex;
 use skyzen_manifest::CloudflareSection;
 use std::{
@@ -164,7 +164,7 @@ fn ensure_authenticated() -> Result<()> {
         return Ok(());
     }
 
-    anyhow::bail!(
+    bail!(
         "`wrangler whoami` failed, so Skyzen cannot create resources on your account. \
          Run `wrangler login` (or set CLOUDFLARE_API_TOKEN) and try again.\n{}",
         String::from_utf8_lossy(&output.stderr).trim()
@@ -192,7 +192,7 @@ fn create(slot: &Slot) -> Result<Option<String>> {
             ));
             return Ok(None);
         }
-        anyhow::bail!(
+        bail!(
             "wrangler failed to create {} `{}`:\n{}",
             slot.kind.label(),
             slot.resource_name,

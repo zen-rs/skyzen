@@ -16,6 +16,7 @@ mod lambda_env;
 
 use crate::{
     environment::VariableKind,
+    error::{bail, Result},
     output,
     project::Project,
     providers::{
@@ -23,7 +24,6 @@ use crate::{
         ProviderPlan, RunMode, SecretAction, Step,
     },
 };
-use anyhow::Result;
 use lambda_env::{LambdaEnvironment, LambdaEnvironmentNames};
 use skyzen_manifest::{AwsSection, Manifest};
 
@@ -80,7 +80,7 @@ pub fn prepare(action: &Action, manifest: &Manifest, project: &Project) -> Resul
             ))]
         }
         Action::Secret(secret) => vec![secret_step(secret, manifest, &config, function)?],
-        other => anyhow::bail!(
+        other => bail!(
             "`skyzen {}` has no AWS implementation{}",
             super::action_name(other),
             unsupported_hint(other)
@@ -120,7 +120,7 @@ fn secret_step(
             let resolved = prepare_child_environment(manifest, VariableKind::ALL)?.resolved;
             let delivery = Delivery::from_resolved(&resolved).with_defaults(&config.env);
             if delivery.is_empty() {
-                anyhow::bail!(
+                bail!(
                     "there is nothing to push: Skyzen.toml declares no [[secret]], no native \
                      wiring variable and no [aws.env] entry"
                 );
@@ -450,7 +450,7 @@ mod tests {
         )
         .expect_err("the deployed function would panic at cold start");
 
-        let rendered = format!("{error:#}");
+        let rendered = error.chain().to_string();
         assert!(
             rendered.contains("SKYZEN_TEST_AWS_UNSET_SECRET"),
             "{rendered}"
@@ -503,7 +503,10 @@ mod tests {
         )
         .expect_err("there is nothing to deliver");
 
-        assert!(format!("{error:#}").contains("nothing to push"), "{error}");
+        assert!(
+            error.chain().to_string().contains("nothing to push"),
+            "{error}"
+        );
     }
 
     #[test]

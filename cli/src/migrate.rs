@@ -16,10 +16,10 @@
 use crate::{
     cli::{MigrateCommand, Provider},
     environment::{self, load_manifest_with, runtime_variables_of, Environment, VariableKind},
+    error::{bail, Result, ResultExt as _},
     output,
     runtime::block_on,
 };
-use anyhow::{Context, Result};
 use secrecy::SecretString;
 use skyzen_manifest::{
     migrations::MigrationFile, DatabaseEntry, Manifest, NativeDatabaseBackend,
@@ -89,7 +89,7 @@ pub fn dispatch(provider: Option<Provider>, local: bool) -> Result<Dispatch> {
         return Ok(Dispatch::Provider);
     }
     if local {
-        anyhow::bail!(
+        bail!(
             "`--local` selects the provider's local emulator and has no native meaning; point the \
              database's url_env at a local database instead"
         );
@@ -254,12 +254,12 @@ async fn connect(target: &Target, url: &str) -> Result<Db> {
         // Never reached: a database with no connection URL is refused by `resolve_targets`, which
         // is where the explanation belongs. Reported rather than unreachable so that adding a
         // backend to the schema cannot turn into a panic here.
-        NativeDatabaseBackend::RdsData => anyhow::bail!(
+        NativeDatabaseBackend::RdsData => bail!(
             "database `{}` is reached through the RDS Data API, which is an HTTP service rather \
              than a connection this runner can open",
             target.name
         ),
-        NativeDatabaseBackend::AzureSql => anyhow::bail!(
+        NativeDatabaseBackend::AzureSql => bail!(
             "database `{}` is an Azure SQL database, which speaks TDS; this runner links sqlx, \
              which has no T-SQL driver. Apply its migrations from the application with \
              `Db::migrate`",
@@ -299,7 +299,7 @@ fn connection_url(target: &Target, environment: &Environment) -> Result<SecretSt
 fn resolve_targets(manifest: &Manifest) -> Result<Vec<Target>> {
     let databases = &manifest.data().database;
     if databases.is_empty() {
-        anyhow::bail!(
+        bail!(
             "{} declares no [[database]]; there is nothing to migrate",
             manifest.path().display()
         );
@@ -327,7 +327,7 @@ fn resolve_targets(manifest: &Manifest) -> Result<Vec<Target>> {
     }
 
     if targets.is_empty() {
-        anyhow::bail!(
+        bail!(
             "no [[database]] in {} has a [native.database.<name>] wiring this runner can open a \
              connection through (no wiring: {}; wired to a backend that is not a connection: {}). \
              Add one, apply the migrations from the application itself with `Db::migrate` (see \
@@ -573,7 +573,7 @@ mod tests {
 
         let error = resolve_targets(&load(&manifest_path)).expect_err("bad file name");
         assert!(error.to_string().contains("main"), "{error}");
-        let chain = format!("{error:#}");
+        let chain = error.chain().to_string();
         assert!(chain.contains("0003-bad.sql"), "{chain}");
     }
 
@@ -652,7 +652,7 @@ mod tests {
         )
         .expect("edit an applied migration");
         let error = run(&manifest_path, None, false).expect_err("edited history");
-        let chain = format!("{error:#}");
+        let chain = error.chain().to_string();
         assert!(chain.contains("create_users"), "{chain}");
         assert!(chain.contains("immutable"), "{chain}");
 

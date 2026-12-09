@@ -3,8 +3,10 @@
 //! Rendered from typed structs through `serde_json` rather than assembled as text, so a key that
 //! is renamed or dropped fails the build instead of producing a bundle the host silently ignores.
 
-use crate::providers::{FileContents, GeneratedFile};
-use anyhow::{Context, Result};
+use crate::{
+    error::{Result, ResultExt as _},
+    providers::{FileContents, GeneratedFile},
+};
 use serde::Serialize;
 use skyzen_manifest::{AzureQueueTrigger, AzureSection, HTTP_FUNCTION_NAME};
 use std::{collections::BTreeMap, path::Path};
