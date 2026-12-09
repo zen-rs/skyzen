@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/zen-rs/skyzen/compare/azure/v0.6.0...azure/v0.7.0) - 2026-12-09
+
+### Other
+
+- *(deps)* [**breaking**] update http-kit crates to 0.9.0 and zenwave to 0.14.0
+
 ## [0.6.0](https://github.com/zen-rs/skyzen/compare/azure/v0.5.0...azure/v0.6.0) - 2026-11-30
 
 ### Added

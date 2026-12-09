@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/zen-rs/skyzen/compare/h2/v0.1.0...h2/v0.2.0) - 2026-12-09
+
+### Other
+
+- *(deps)* [**breaking**] update http-kit crates to 0.9.0 and zenwave to 0.14.0
+
 ## [0.1.0](https://github.com/zen-rs/skyzen/releases/tag/h2/v0.1.0) - 2026-11-30
 
 ### Added
