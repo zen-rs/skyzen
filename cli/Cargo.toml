@@ -14,7 +14,6 @@ name = "skyzen"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1"
 askama = "0.16"
 # The Lambda environment is delivered in-process rather than through `cargo lambda`, so a value
 # never reaches a command line. The CLI runs on tokio, so it keeps the SDK's tokio client; the SDK
@@ -56,6 +55,7 @@ skyzen-manifest.workspace = true
 # links the same runner and the same sqlx drivers the application would use. `tls-rustls` picks
 # sqlx's TLS stack; sqlx's runtime-neutral runtime runs under the CLI's own current-thread runtime.
 skyzen-services = { workspace = true, features = ["postgres", "mysql", "sqlite", "tls-rustls"] }
+thiserror = "2"
 tokio = { version = "1.49", features = ["rt", "net", "time"] }
 toml = "1.0"
 toml_edit = "0.22"

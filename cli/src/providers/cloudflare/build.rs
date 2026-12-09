@@ -5,10 +5,10 @@
 //! `cargo install skyzen-cli` is the whole toolchain install.
 
 use crate::{
+    error::{bail, CliError, Result, ResultExt as _},
     output,
     project::{Project, WASM_TARGET},
 };
-use anyhow::{Context, Result};
 use askama::Template;
 use flate2::{write::GzEncoder, Compression};
 use skyzen_manifest::CloudflareSection;
@@ -183,7 +183,7 @@ pub fn check_wasm_bindgen_agreement(project: &Project) -> Result<()> {
         return Ok(());
     }
 
-    anyhow::bail!(
+    bail!(
         "wasm-bindgen version mismatch: {} resolves wasm-bindgen {resolved}, but skyzen embeds the \
          {embedded} bindings generator. wasm-bindgen requires an exact match between the macro that \
          produced the module and the generator that consumes it.\nRun:\n  cargo update -p wasm-bindgen --precise {embedded}",
@@ -212,14 +212,14 @@ fn run_cargo_build(plan: &BuildPlan) -> Result<()> {
         .context("failed to launch cargo build for the Cloudflare worker")?;
 
     if !status.success() {
-        anyhow::bail!(
+        bail!(
             "cargo build failed while preparing Cloudflare worker artifacts from {}",
             plan.cargo_manifest_path.display()
         );
     }
 
     if !plan.wasm_artifact_path.exists() {
-        anyhow::bail!(
+        bail!(
             "expected wasm artifact at {} after cargo build, but it was not produced",
             plan.wasm_artifact_path.display()
         );
@@ -252,15 +252,19 @@ fn generate_wasm_bindings(plan: &BuildPlan) -> Result<()> {
         .input_path(&plan.wasm_artifact_path)
         .out_name(&plan.bindgen_out_name)
         .web(true)
+        .map_err(CliError::wasm_bindgen)
         .context("failed to configure wasm-bindgen output mode")?
         .typescript(false);
-    bindgen.generate(&plan.output_dir).with_context(|| {
-        format!(
-            "failed to generate wasm bindings from {} into {}",
-            plan.wasm_artifact_path.display(),
-            plan.output_dir.display()
-        )
-    })?;
+    bindgen
+        .generate(&plan.output_dir)
+        .map_err(CliError::wasm_bindgen)
+        .with_context(|| {
+            format!(
+                "failed to generate wasm bindings from {} into {}",
+                plan.wasm_artifact_path.display(),
+                plan.output_dir.display()
+            )
+        })?;
 
     fs::rename(&generated_entry_path, &plan.bindings_js_path).with_context(|| {
         format!(
@@ -316,7 +320,7 @@ fn verify_durable_exports(bindings_source: &str, exports: &[DurableObjectExport]
         })
         .collect::<Vec<_>>()
         .join("\n");
-    anyhow::bail!(
+    bail!(
         "Skyzen.toml declares Durable Object bindings the wasm module does not export:\n{details}"
     )
 }

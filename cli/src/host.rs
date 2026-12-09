@@ -11,8 +11,10 @@ pub mod ethtool_set;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
-use crate::providers::Step;
-use anyhow::Result;
+use crate::{
+    error::{bail, Result},
+    providers::Step,
+};
 use skyzen_manifest::NativeLinuxSection;
 
 /// Report the acceleration facilities of the machine `skyzen doctor` runs on.
@@ -29,7 +31,7 @@ pub fn report() -> usize {
             0
         }
         Err(error) => {
-            crate::output::failed(format!("native: {error:#}"));
+            crate::output::failed(format!("native: {}", error.chain()));
             1
         }
     }
@@ -69,7 +71,7 @@ pub fn apply_steps(section: &NativeLinuxSection, dry_run: bool) -> Result<Vec<St
 /// Always.
 #[cfg(not(target_os = "linux"))]
 pub fn apply_steps(_section: &NativeLinuxSection, _dry_run: bool) -> Result<Vec<Step>> {
-    anyhow::bail!(
+    bail!(
         "[native.linux] configures the Linux host the CLI runs on; this machine runs {}",
         std::env::consts::OS
     )
@@ -85,8 +87,6 @@ pub fn ensure_root(what: &str) -> Result<()> {
     if nix::unistd::geteuid().is_root() {
         Ok(())
     } else {
-        anyhow::bail!(
-            "{what} needs root; run it with sudo, or pass --dry-run to see what it would do"
-        )
+        bail!("{what} needs root; run it with sudo, or pass --dry-run to see what it would do")
     }
 }

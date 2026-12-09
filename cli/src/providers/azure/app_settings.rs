@@ -11,11 +11,11 @@
 //! the identity the developer already logged in with and Skyzen never handles a credential.
 
 use crate::{
+    error::{bail, Result, ResultExt as _},
     output,
     providers::{secrets::Delivery, Task},
     runtime::block_on,
 };
-use anyhow::{Context, Result};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -228,8 +228,8 @@ async fn check(response: zenwave::Response, what: &str) -> Result<String> {
         .ok()
         .and_then(|document| document.error?.message);
     match reason {
-        Some(message) => anyhow::bail!("Azure refused to {what} ({status}): {message}"),
-        None => anyhow::bail!("Azure refused to {what} ({status})"),
+        Some(message) => bail!("Azure refused to {what} ({status}): {message}"),
+        None => bail!("Azure refused to {what} ({status})"),
     }
 }
 
@@ -260,7 +260,7 @@ fn access_token() -> Result<SecretString> {
              `az login`",
         )?;
     if !output.status.success() {
-        anyhow::bail!(
+        bail!(
             "`az account get-access-token` failed with status {}; run `az login`",
             output.status
         );

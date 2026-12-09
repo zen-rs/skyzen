@@ -7,9 +7,12 @@
 //! generator was built from — that is a correctness constraint, not a freshness one.
 
 use crate::{
-    cli::Template, environment, output, providers::cloudflare::build::embedded_wasm_bindgen_version,
+    cli::Template,
+    environment,
+    error::{bail, Result, ResultExt as _},
+    output,
+    providers::cloudflare::build::embedded_wasm_bindgen_version,
 };
-use anyhow::{Context, Result};
 use askama::Template as _;
 use skyzen_manifest::Manifest;
 use std::{
@@ -429,23 +432,23 @@ fn validate_package_name(name: &str) -> Result<()> {
 
     let mut characters = name.chars();
     let Some(first) = characters.next() else {
-        anyhow::bail!("the package name cannot be empty");
+        bail!("the package name cannot be empty");
     };
     if !first.is_ascii_alphabetic() && first != '_' {
-        anyhow::bail!(
+        bail!(
             "`{name}` cannot be used as a package name: it must start with a letter or underscore"
         );
     }
     if let Some(invalid) = name.chars().find(|character| {
         !character.is_ascii_alphanumeric() && *character != '-' && *character != '_'
     }) {
-        anyhow::bail!(
+        bail!(
             "`{name}` cannot be used as a package name: `{invalid}` is not allowed; use letters, \
              digits, `-` and `_`"
         );
     }
     if RESERVED.contains(&name) {
-        anyhow::bail!("`{name}` cannot be used as a package name: it is a Rust keyword");
+        bail!("`{name}` cannot be used as a package name: it is a Rust keyword");
     }
     Ok(())
 }
@@ -463,7 +466,7 @@ fn ensure_target_dir(root: &Path, request: &ScaffoldRequest<'_>) -> Result<()> {
         let mut entries =
             fs::read_dir(root).with_context(|| format!("failed to read {}", root.display()))?;
         if entries.next().is_some() {
-            anyhow::bail!(
+            bail!(
                 "target directory `{}` already exists and is not empty; pass --force to keep the \
                  files that are already there, or --overwrite to replace them",
                 root.display()
@@ -474,7 +477,7 @@ fn ensure_target_dir(root: &Path, request: &ScaffoldRequest<'_>) -> Result<()> {
 
     // Overwriting inside a dirty worktree destroys work that is not recoverable from git.
     if request.existing == ExistingFiles::Replace && is_dirty_git_worktree(root) {
-        anyhow::bail!(
+        bail!(
             "`{}` is a git worktree with uncommitted changes; commit or stash them before \
              scaffolding with --overwrite",
             root.display()
@@ -522,7 +525,7 @@ fn install_dependencies(root: &Path, template: Template) -> Result<()> {
                 .map(|spec| format!("  cargo {}", spec.cargo_add_args().join(" ")))
                 .collect::<Vec<_>>()
                 .join("\n");
-            anyhow::bail!(
+            bail!(
                 "the project was generated, but its dependencies could not be added (offline?). \
                  Run these in {}:\n{commands}",
                 root.display()

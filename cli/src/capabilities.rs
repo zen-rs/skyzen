@@ -11,8 +11,11 @@
 //! means the versions are whatever the registry actually has, and the edit is a command the user
 //! ran on purpose.
 
-use crate::{output, project::Project};
-use anyhow::{Context, Result};
+use crate::{
+    error::{bail, CliError, Result, ResultExt as _},
+    output,
+    project::Project,
+};
 use skyzen_manifest::{NativeDatabaseBackend, NativeServiceBackend, ServiceType, SkyzenManifest};
 use std::{
     collections::BTreeSet,
@@ -227,14 +230,14 @@ pub fn lookup(name: &str) -> Result<&'static Capability> {
         .iter()
         .find(|capability| capability.name == name)
         .ok_or_else(|| {
-            anyhow::anyhow!(
+            CliError::message(format!(
                 "unknown capability `{name}`; expected one of: {}",
                 CATALOGUE
                     .iter()
                     .map(|capability| capability.name)
                     .collect::<Vec<_>>()
                     .join(", ")
-            )
+            ))
         })
 }
 
@@ -349,7 +352,7 @@ pub fn ensure_present(manifest: &SkyzenManifest, project: &Project) -> Result<()
         .map(|requirement| requirement.name)
         .collect::<Vec<_>>()
         .join(", ");
-    anyhow::bail!(
+    bail!(
         "Skyzen.toml declares capabilities that need crates {names} is missing from {}.\nRun:\n{commands}",
         project.manifest_path().display()
     )
@@ -390,7 +393,7 @@ pub fn add(root: &Path, names: &[String], list_only: bool) -> Result<()> {
             .status()
             .with_context(|| format!("failed to launch `{}`", requirement.cargo_add_command()))?;
         if !status.success() {
-            anyhow::bail!("`{}` failed", requirement.cargo_add_command());
+            bail!("`{}` failed", requirement.cargo_add_command());
         }
     }
 

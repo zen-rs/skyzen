@@ -13,7 +13,6 @@
 
 use std::{fmt, fs, path::PathBuf};
 
-use anyhow::{Context, Result};
 use skyzen_manifest::{KernelTlsState, NativeLinuxNic, NativeLinuxSection, RxIrqPlacement};
 
 use super::super::ethtool_set;
@@ -24,6 +23,7 @@ use super::{
     TLS_HW_TX_OFFLOAD,
 };
 use crate::{
+    error::{bail, CliError, Result, ResultExt as _},
     output,
     providers::{Step, Task},
 };
@@ -142,9 +142,9 @@ impl Plan {
             match facility("kernel_tls", &host.kernel_tls)? {
                 KernelTls::Loaded => plan.already.push("the `tls` module is loaded".to_owned()),
                 KernelTls::Loadable => plan.operations.push(Operation::LoadTls),
-                KernelTls::Absent => anyhow::bail!(
-                    "[native.linux] kernel_tls = \"loaded\": this kernel has no `tls` module"
-                ),
+                KernelTls::Absent => {
+                    bail!("[native.linux] kernel_tls = \"loaded\": this kernel has no `tls` module")
+                }
             }
         }
         for (sysctl, wanted, current) in [
@@ -170,7 +170,7 @@ impl Plan {
         for (name, wanted) in &section.nic {
             let Some(nic) = nics.iter().find(|nic| nic.name == *name) else {
                 let names: Vec<&str> = nics.iter().map(|nic| nic.name.as_str()).collect();
-                anyhow::bail!(
+                bail!(
                     "[native.linux.nic.{name}]: this host has no physical interface `{name}` \
                      (it has: {})",
                     if names.is_empty() {
@@ -204,7 +204,7 @@ impl Plan {
                     self.already
                         .push(format!("{name}: {feature} is {}", on_off(enable)));
                 }
-                (true, Offload::Unsupported) => anyhow::bail!(
+                (true, Offload::Unsupported) => bail!(
                     "[native.linux.nic.{name}] {}: {name} cannot turn {feature} on",
                     feature.replace('-', "_")
                 ),
@@ -264,7 +264,7 @@ impl Plan {
                 .find(|nic| nic.nic == *name)
                 .map_or_default(|nic| nic.irqs.as_slice());
             if irqs.is_empty() {
-                anyhow::bail!(
+                bail!(
                     "[native.linux.nic.{name}] rx_irqs = \"serving\": {name} has no \
                      receive-queue interrupt in /proc/interrupts"
                 );
@@ -292,7 +292,9 @@ impl Plan {
 /// A facility's state, or the failure naming what could not be read.
 fn facility<'a, T>(what: &str, probe: &'a Probe<T>) -> Result<&'a T> {
     probe.as_ref().map_err(|why| {
-        anyhow::anyhow!("[native.linux] {what}: this host does not tell its state: {why}")
+        CliError::message(format!(
+            "[native.linux] {what}: this host does not tell its state: {why}"
+        ))
     })
 }
 
@@ -455,9 +457,9 @@ fn load_tls() -> Result<()> {
     .context("cannot open a TCP socket")?;
     match setsockopt(&socket, TcpUlp::default(), b"tls") {
         Ok(()) | Err(Errno::ENOTCONN) => Ok(()),
-        Err(Errno::ENOENT) => anyhow::bail!(
-            "the kernel could not load the `tls` module (setsockopt TCP_ULP answered ENOENT)"
-        ),
+        Err(Errno::ENOENT) => {
+            bail!("the kernel could not load the `tls` module (setsockopt TCP_ULP answered ENOENT)")
+        }
         Err(error) => Err(error).context("setsockopt(TCP_ULP, \"tls\") failed for another reason"),
     }
 }
@@ -472,7 +474,7 @@ async fn set_feature(nic: &str, feature: &str, enable: bool) -> Result<()> {
             )
         })?;
     if !unapplied.is_empty() {
-        anyhow::bail!(
+        bail!(
             "{nic}'s driver did not turn {feature} {}, though it lists it as changeable",
             on_off(enable)
         );
@@ -507,7 +509,7 @@ impl Task for Verify {
         let plan = crate::runtime::block_on(Plan::read(&self.section))??;
         if !plan.operations.is_empty() {
             let left: Vec<String> = plan.operations.iter().map(ToString::to_string).collect();
-            anyhow::bail!(
+            bail!(
                 "the host did not take every [native.linux] setting; still to do:\n{}",
                 left.join("\n")
             );

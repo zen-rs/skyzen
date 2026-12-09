@@ -13,10 +13,10 @@ use crate::{
     capabilities,
     cli::Provider,
     environment::{self, ResolvedVariables, RuntimeVariable, VariableKind},
+    error::{bail, CliError, Result, ResultExt as _},
     output,
     project::{Project, WASM_TARGET},
 };
-use anyhow::{Context, Result};
 use secrecy::{ExposeSecret as _, SecretString};
 use skyzen_manifest::{Manifest, SkyzenManifest, VarName};
 use std::{
@@ -333,7 +333,7 @@ impl ProviderPlan {
             .split_last()
             .context("a supervised run needs a command to supervise")?;
         let Step::Command(command) = last else {
-            anyhow::bail!(
+            bail!(
                 "a supervised run must end in the process to supervise, not `{}`",
                 last.describe()
             );
@@ -371,7 +371,7 @@ pub fn run_command(command: &CommandPlan, child_env: &[(String, String)]) -> Res
         .wait()
         .with_context(|| format!("failed to wait for {}", command.program))?;
     if !status.success() {
-        anyhow::bail!("command failed with status {status}: {display}");
+        bail!("command failed with status {status}: {display}");
     }
     Ok(())
 }
@@ -415,7 +415,7 @@ pub fn prepare(
 ) -> Result<ProviderPlan> {
     let provider = provider.unwrap_or_else(|| action.default_provider());
     if provider == Provider::Native && action.requires_cloud() {
-        anyhow::bail!(
+        bail!(
             "`skyzen {}` needs a cloud provider; pass --provider cloudflare",
             action_name(action)
         );
@@ -424,9 +424,7 @@ pub fn prepare(
     // undeployed artifact to leave behind.
     if provider != Provider::Cloudflare && matches!(action, Action::Deploy(DeployMode::UploadOnly))
     {
-        anyhow::bail!(
-            "`skyzen deploy --upload-only` is only implemented by the Cloudflare provider"
-        );
+        bail!("`skyzen deploy --upload-only` is only implemented by the Cloudflare provider");
     }
 
     let manifest = load_or_empty(manifest_path)?;
@@ -434,9 +432,7 @@ pub fn prepare(
     // nothing but the manifest: no cargo, no project metadata, no environment.
     if matches!(action, Action::Deploy(DeployMode::HostOnly)) {
         if provider != Provider::Native {
-            anyhow::bail!(
-                "`skyzen deploy --host-only` applies `[native.linux]`; pass --provider native"
-            );
+            bail!("`skyzen deploy --host-only` applies `[native.linux]`; pass --provider native");
         }
         return native::host_only(&manifest, dry_run);
     }
@@ -521,18 +517,18 @@ pub fn provision(
 ) -> Result<()> {
     match provider.unwrap_or(Provider::Cloudflare) {
         Provider::Native => {
-            anyhow::bail!("`skyzen provision` needs a cloud provider; pass --provider cloudflare")
+            bail!("`skyzen provision` needs a cloud provider; pass --provider cloudflare")
         }
         // Provisioning is Cloudflare-only because wrangler is the only one of the three CLIs that
         // creates a resource *and* hands back an id the manifest has to record. `cargo lambda
         // deploy` creates the function itself, and a Function App is created by `az functionapp
         // create` before anything is published to it.
-        Provider::Aws => anyhow::bail!(
+        Provider::Aws => bail!(
             "`skyzen provision` has no AWS implementation: `skyzen deploy --provider aws` creates \
              the function, and its queues and buckets are created by Terraform, CloudFormation or \
              the AWS console"
         ),
-        Provider::Azure => anyhow::bail!(
+        Provider::Azure => bail!(
             "`skyzen provision` has no Azure implementation: create the Function App with `az \
              functionapp create` (stack: .NET / Custom Handler), then run `skyzen deploy \
              --provider azure`"
@@ -541,7 +537,7 @@ pub fn provision(
             let manifest = environment::load_manifest(manifest_path)?;
             let config = manifest
                 .cloudflare(environment)?
-                .ok_or_else(|| anyhow::anyhow!("missing [cloudflare] section in Skyzen.toml"))?;
+                .ok_or_else(|| CliError::message("missing [cloudflare] section in Skyzen.toml"))?;
             let tasks = cloudflare::provision::plan(config);
             cloudflare::provision::run(&tasks, manifest.path(), environment, dry_run)
         }
@@ -613,7 +609,7 @@ pub fn doctor(
     if failures == 0 {
         Ok(())
     } else {
-        anyhow::bail!("{failures} check(s) failed; see the report above")
+        bail!("{failures} check(s) failed; see the report above")
     }
 }
 
@@ -841,7 +837,7 @@ pub fn report_runtime_variables(
         return;
     }
     let loaded = environment::Environment::load(manifest.root_dir()).unwrap_or_else(|error| {
-        output::warn(format!("{label}: {error:#}"));
+        output::warn(format!("{label}: {}", error.chain()));
         environment::Environment::default()
     });
     for variable in variables {
@@ -915,7 +911,7 @@ fn check_cloudflare_manifest(manifest: &Manifest, environment: Option<&str>) -> 
             cloudflare::build::embedded_wasm_bindgen_version()
         )),
         Err(error) => {
-            output::failed(format!("cloudflare: {error:#}"));
+            output::failed(format!("cloudflare: {}", error.chain()));
             failures += 1;
         }
     }
@@ -1017,12 +1013,12 @@ fn ensure_declared_secret(manifest: &SkyzenManifest, name: &VarName) -> Result<(
         .map(|entry| entry.name.as_str())
         .collect::<Vec<_>>();
     if declared.is_empty() {
-        anyhow::bail!(
+        bail!(
             "`{name}` is not a declared secret: Skyzen.toml has no [[secret]] entries. Add one \
              (`[[secret]]` with `name = \"{name}\"`) so the application can read it."
         );
     }
-    anyhow::bail!(
+    bail!(
         "`{name}` is not a declared secret; Skyzen.toml declares: {}",
         declared.join(", ")
     )

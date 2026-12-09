@@ -9,6 +9,7 @@ pub mod wrangler;
 
 use crate::{
     environment::ResolvedVariables,
+    error::{bail, CliError, Result, ResultExt as _},
     project::{Project, WASM_TARGET},
     providers::{
         Action, CommandPlan, CommandStdin, DeployMode, FileContents, GeneratedFile, ProviderPlan,
@@ -16,7 +17,6 @@ use crate::{
     },
 };
 
-use anyhow::{Context, Result};
 use build::{BuildPlan, DurableObjectExport};
 use secrets::SecretDelivery;
 use skyzen_manifest::{CloudflareSection, Manifest, ServiceType, SkyzenManifest};
@@ -46,7 +46,7 @@ pub fn prepare(
 ) -> Result<ProviderPlan> {
     let config = manifest
         .cloudflare(environment)?
-        .ok_or_else(|| anyhow::anyhow!("missing [cloudflare] section in Skyzen.toml"))?;
+        .ok_or_else(|| CliError::message("missing [cloudflare] section in Skyzen.toml"))?;
     ensure_bindings_line_up(manifest.data(), config)?;
 
     let wrangler_path = manifest.root_dir().join(WRANGLER_CONFIG_PATH);
@@ -91,7 +91,7 @@ pub fn prepare(
     let rendered = wrangler::render(&RenderRequest {
         base: manifest
             .cloudflare(None)?
-            .ok_or_else(|| anyhow::anyhow!("missing [cloudflare] section in Skyzen.toml"))?,
+            .ok_or_else(|| CliError::message("missing [cloudflare] section in Skyzen.toml"))?,
         environments,
         root_dir: manifest.root_dir(),
         entry_js_path: &entry_js_path,
@@ -368,7 +368,7 @@ pub fn ensure_bindings_line_up(
         return Ok(());
     }
 
-    anyhow::bail!(
+    bail!(
         "Skyzen.toml's portable capabilities do not line up with its Cloudflare bindings:\n{}",
         problems
             .iter()
@@ -469,7 +469,7 @@ fn resolve_build_plan(
         })?;
 
     if entry_stem.ends_with("_bg") {
-        anyhow::bail!(
+        bail!(
             "cloudflare.main file stem must not end with `_bg`; Skyzen reserves that suffix for generated support artifacts"
         );
     }
@@ -509,13 +509,13 @@ fn entry_relative_path(config: &CloudflareSection) -> PathBuf {
 fn entry_relative_path_checked(config: &CloudflareSection) -> Result<PathBuf> {
     let path = entry_relative_path(config);
     if path.is_absolute() {
-        anyhow::bail!(
+        bail!(
             "cloudflare.main must be relative to the project root, got {}",
             path.display()
         );
     }
     if path.extension().and_then(OsStr::to_str) != Some("js") {
-        anyhow::bail!(
+        bail!(
             "cloudflare.main must point to a .js file, got {}",
             path.display()
         );
@@ -588,7 +588,7 @@ mod tests {
         manifest: &Manifest,
         environment: Option<&str>,
         dry_run: bool,
-    ) -> anyhow::Result<PlannedWork> {
+    ) -> crate::error::Result<PlannedWork> {
         let wrangler_path = manifest.root_dir().join(super::WRANGLER_CONFIG_PATH);
         let wrangler_dir: PathBuf = wrangler_path.parent().expect("a parent").to_path_buf();
         let config = manifest
@@ -877,7 +877,7 @@ mod tests {
         let (_dir, manifest) = project(CLASSIC, "");
         let error = work(&Action::Deploy(DeployMode::Full), &manifest, None, false)
             .expect_err("the value is set nowhere, and a Worker without it panics at cold start");
-        let rendered = format!("{error:#}");
+        let rendered = error.chain().to_string();
         assert!(rendered.contains("STRIPE_KEY"), "{rendered}");
         assert!(rendered.contains("[[secret]] STRIPE_KEY"), "{rendered}");
     }
@@ -1040,9 +1040,7 @@ mod tests {
         let (_dir, manifest) = project(STORE_BACKED, "");
         let error = work(&Action::Secret(SecretAction::Push), &manifest, None, false)
             .expect_err("there is nothing a bulk upload could deliver");
-        assert!(
-            format!("{error:#}").contains("skyzen secret set"),
-            "{error:#}"
-        );
+        let chain = error.chain().to_string();
+        assert!(chain.contains("skyzen secret set"), "{chain}");
     }
 }

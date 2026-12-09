@@ -6,8 +6,10 @@
 //! The application's variables — `[[secret]]` values and native wiring, as
 //! [`crate::environment`] resolves them — are delivered in an owner-only `EnvironmentFile`.
 
-use crate::environment::{self, ResolvedVariables};
-use anyhow::{Context, Result};
+use crate::{
+    environment::{self, ResolvedVariables},
+    error::{bail, Result, ResultExt as _},
+};
 use askama::Template;
 use secrecy::SecretString;
 use skyzen_manifest::{ListenSetting, NativeServerSection};
@@ -68,7 +70,7 @@ impl Unit {
     pub fn new(name: &str, paths: &Paths<'_>, sandbox: Sandbox) -> Result<Self> {
         for path in [paths.root, paths.binary, paths.skyzen, paths.manifest] {
             if path.to_string_lossy().contains(['\n', '\r']) {
-                anyhow::bail!(
+                bail!(
                     "`{}` holds a line break, which a systemd unit cannot carry; move it",
                     path.display()
                 );
@@ -184,7 +186,7 @@ impl Sandbox {
         let mut capabilities = BTreeSet::new();
         let mut runtime_directory = false;
         let address = match &server.listen {
-            None => anyhow::bail!(
+            None => bail!(
                 "[native.server] listen is not set; a deployed service would listen on an \
                  ephemeral localhost port nothing can find. Set it to an address, \
                  `listen = \"0.0.0.0:8080\"`, or a socket, `listen = {{ unix = \"/run/{name}/{name}.sock\" }}`"
@@ -198,7 +200,7 @@ impl Sandbox {
             Some(ListenSetting::Unix { unix }) => {
                 let directory = Path::new(RUNTIME_ROOT).join(name);
                 if unix.parent() != Some(directory.as_path()) {
-                    anyhow::bail!(
+                    bail!(
                         "[native.server] listen: the socket {} must be directly in {}, the one \
                          directory the service can write under /run",
                         unix.display(),
@@ -236,7 +238,7 @@ impl Sandbox {
                 }
             }
             None if server.busy_poll_prefer || server.busy_poll_budget.is_some() => {
-                anyhow::bail!(
+                bail!(
                     "[native.server] busy_poll_prefer and busy_poll_budget refine busy polling, \
                      which is off: set busy_poll"
                 )

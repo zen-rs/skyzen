@@ -4,6 +4,7 @@ mod capabilities;
 mod cli;
 mod dev;
 mod environment;
+mod error;
 mod host;
 mod migrate;
 mod openapi;
@@ -15,9 +16,9 @@ mod runtime;
 mod scaffold;
 mod secret_files;
 
-use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
 use cli::{Cli, Command, SecretCommand};
+use error::{bail, Result, ResultExt as _};
 use providers::{Action, DeployMode, FileContents, ProviderPlan, RunMode, SecretAction};
 use secrecy::{zeroize::Zeroize as _, ExposeSecret as _};
 use std::{
@@ -28,7 +29,7 @@ use std::{
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("error: {error:#}");
+        eprintln!("error: {}", error.chain());
         std::process::exit(1);
     }
 }
@@ -181,7 +182,7 @@ fn read_secret_value(name: &skyzen_manifest::VarName) -> Result<secrecy::SecretS
     buffer.zeroize();
 
     if value.expose_secret().is_empty() {
-        anyhow::bail!(
+        bail!(
             "no value for `{name}` on standard input; pipe one in, as in `printf %s \"$VALUE\" | \
              skyzen secret set {name}`"
         );

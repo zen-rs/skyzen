@@ -6,7 +6,7 @@
 //! call and gives it back. A thread pool would be pure startup cost for a handful of round trips,
 //! and a runtime built per call site would be the same three lines written four times.
 
-use anyhow::{Context, Result};
+use crate::error::{Result, ResultExt as _};
 use std::future::Future;
 
 /// Run one future to completion on a current-thread runtime built for it.

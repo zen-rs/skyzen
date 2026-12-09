@@ -87,8 +87,9 @@ fn every_template_generates_the_files_a_project_needs() {
     for (label, template) in ALL_TEMPLATES {
         let dir = temp_dir();
         let root = project_dir(&dir);
-        create_project(&request(&root, *template))
-            .unwrap_or_else(|error| panic!("template `{label}` failed to scaffold: {error:#}"));
+        create_project(&request(&root, *template)).unwrap_or_else(|error| {
+            panic!("template `{label}` failed to scaffold: {}", error.chain())
+        });
 
         for expected in [
             "Cargo.toml",
@@ -256,7 +257,7 @@ fn every_template_manifest_renders_a_wrangler_config_wrangler_can_read() {
             // A scaffolded project has no provisioned ids yet, which is exactly what `dev` does.
             id_policy: IdPolicy::LocalPlaceholder,
         })
-        .unwrap_or_else(|error| panic!("template `{label}` failed to render: {error:#}"));
+        .unwrap_or_else(|error| panic!("template `{label}` failed to render: {}", error.chain()));
 
         let parsed: toml::Table = toml::from_str(&rendered)
             .unwrap_or_else(|error| panic!("template `{label}` rendered invalid TOML: {error}"));
