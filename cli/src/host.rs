@@ -6,6 +6,8 @@
 //! has enabled, read from netlink, sysfs and procfs — and what the deployment compares
 //! `[native.linux]` against, so the report and the configuration cannot disagree.
 
+#[cfg(any(target_os = "linux", test))]
+pub mod ethtool_set;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
