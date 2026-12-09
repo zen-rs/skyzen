@@ -14,6 +14,7 @@ use ethtool::{
 use futures_util::StreamExt as _;
 use skyzen_core::steering::{physical_nics, Placement, Unavailable};
 
+use super::ethtool_set::{ETHTOOL_TCP_DATA_SPLIT_DISABLED, ETHTOOL_TCP_DATA_SPLIT_ENABLED};
 use crate::output;
 
 /// Why a facility's state could not be determined.
@@ -559,8 +560,8 @@ impl Ethtool {
             Some(None) => Err(Unknown(
                 "the driver does not report it (or the kernel predates 6.0)".to_owned(),
             )),
-            Some(Some(1)) => Ok(DataSplit::Disabled),
-            Some(Some(2)) => Ok(DataSplit::Enabled),
+            Some(Some(ETHTOOL_TCP_DATA_SPLIT_DISABLED)) => Ok(DataSplit::Disabled),
+            Some(Some(ETHTOOL_TCP_DATA_SPLIT_ENABLED)) => Ok(DataSplit::Enabled),
             Some(Some(other)) => Err(Unknown(format!("the kernel reported state {other}"))),
         };
         (tx, rx, data_split)

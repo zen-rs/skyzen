@@ -43,7 +43,7 @@ allow = [
 [bans]
 # Aligned with workspace clippy.multiple_crate_versions = "allow".
 multiple-versions = "allow"
-# Git dependencies in workspace manifests omit `version`, which cargo-deny
+# Path-only workspace dev-dependencies omit `version`, which cargo-deny
 # treats as wildcard dependencies.
 wildcards = "allow"
 
@@ -51,12 +51,4 @@ wildcards = "allow"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = [
-    "https://github.com/lexoliu/compio",
-    "https://github.com/lexoliu/ethtool",
-    "https://github.com/lexoliu/executor-core",
-    "https://github.com/lexoliu/quiche",
-    "https://github.com/zen-rs/http-kit",
-    "https://github.com/zen-rs/zenpath",
-    "https://github.com/zen-rs/zenwave",
-]
+allow-git = []

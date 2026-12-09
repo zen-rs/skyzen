@@ -32,10 +32,11 @@
 //! makes non-blocking submits carry `IORING_ENTER_GETEVENTS` whenever deferred completions are
 //! pending. Kernels before Linux 6.1 step down to `IORING_SETUP_SINGLE_ISSUER` alone, and kernels
 //! before 6.0 (or hosts where `io_uring` itself is blocked) fall back to compio's default setup
-//! rather than dropping an `io_uring`-capable kernel onto `epoll`. The receive ring is registered
-//! for incremental consumption (`IOU_PBUF_RING_INC`): a receive takes only the bytes it needs from
+//! rather than dropping an `io_uring`-capable kernel onto `epoll`. The receive ring requests
+//! incremental consumption (`IOU_PBUF_RING_INC`): a receive takes only the bytes it needs from
 //! a buffer and the next continues in it, so many small reads share one buffer. Kernels before
-//! Linux 6.12 reject that, and `http-kit-io` then registers the ring consuming whole buffers. The
+//! Linux 6.12 reject that, and `http-kit-io` currently registers whole-buffer rings until upstream
+//! `compio` exposes `Extra::buffer_more` (`zen-rs/http-kit#196`). The
 //! other two are shared handles, like
 //! [`StaticCacheSettings`](crate::static_files::StaticCacheSettings): every serving thread's
 //! driver holds a clone of the same two, and a handler that extracts [`IoSettings`] changes them

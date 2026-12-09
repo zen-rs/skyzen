@@ -14,8 +14,9 @@
 use std::{fmt, fs, path::PathBuf};
 
 use anyhow::{Context, Result};
-use ethtool::{EthtoolRingParsed, EthtoolTcpDataSplit};
 use skyzen_manifest::{KernelTlsState, NativeLinuxNic, NativeLinuxSection, RxIrqPlacement};
+
+use super::super::ethtool_set;
 
 use super::{
     nic_directory, serving_threads, DataSplit, Host, KernelTls, Nic, Offload, Probe, Sysctl,
@@ -462,22 +463,14 @@ fn load_tls() -> Result<()> {
 }
 
 async fn set_feature(nic: &str, feature: &str, enable: bool) -> Result<()> {
-    let (connection, mut handle, _) =
-        ethtool::new_connection().context("cannot open a generic netlink socket")?;
-    let driver = tokio::spawn(connection);
-    let unapplied = handle
-        .feature()
-        .set(nic)
-        .feature(feature, enable)
-        .execute()
-        .await;
-    driver.abort();
-    let unapplied = unapplied.with_context(|| {
-        format!(
-            "ethtool netlink refused turning {nic} {feature} {}",
-            on_off(enable)
-        )
-    })?;
+    let unapplied = ethtool_set::set_feature(nic, feature, enable)
+        .await
+        .with_context(|| {
+            format!(
+                "ethtool netlink refused turning {nic} {feature} {}",
+                on_off(enable)
+            )
+        })?;
     if !unapplied.is_empty() {
         anyhow::bail!(
             "{nic}'s driver did not turn {feature} {}, though it lists it as changeable",
@@ -488,24 +481,14 @@ async fn set_feature(nic: &str, feature: &str, enable: bool) -> Result<()> {
 }
 
 async fn set_data_split(nic: &str, enable: bool) -> Result<()> {
-    let (connection, mut handle, _) =
-        ethtool::new_connection().context("cannot open a generic netlink socket")?;
-    let driver = tokio::spawn(connection);
-    let mut config = EthtoolRingParsed::default();
-    config.iface_name = Some(nic.to_owned());
-    config.tcp_data_split = Some(if enable {
-        EthtoolTcpDataSplit::Enabled
-    } else {
-        EthtoolTcpDataSplit::Disabled
-    });
-    let applied = handle.apply_ring(config).await;
-    driver.abort();
-    applied.with_context(|| {
-        format!(
-            "ethtool netlink refused turning {nic} tcp-data-split {}",
-            on_off(enable)
-        )
-    })
+    ethtool_set::set_data_split(nic, enable)
+        .await
+        .with_context(|| {
+            format!(
+                "ethtool netlink refused turning {nic} tcp-data-split {}",
+                on_off(enable)
+            )
+        })
 }
 
 /// The closing step: read the host again and require that nothing is left to change, then report

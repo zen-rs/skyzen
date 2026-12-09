@@ -32,7 +32,7 @@ tracing.workspace = true
 # tokio is here only to assert that no tokio runtime is running.
 compio = { workspace = true, features = ["runtime", "macros"] }
 tokio = { version = "1", default-features = false, features = ["rt"] }
-skyzen-test = { workspace = true, features = ["loopback"] }
+skyzen-test = { path = "../test", features = ["loopback"] }
 
 [lints]
 workspace = true

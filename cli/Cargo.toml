@@ -44,7 +44,7 @@ regex = "1"
 # The Azure app settings are read and written over ARM, which has no Rust SDK for the Web Apps
 # provider; zenwave is the workspace's HTTP client — hyper over async-io with rustls verified
 # against the OS trust store, the same selection `skyzen-azure` makes.
-zenwave = { git = "https://github.com/zen-rs/zenwave", branch = "main", default-features = false, features = ["hyper-backend", "rustls", "http2"] }
+zenwave = { version = "0.13.0", default-features = false, features = ["hyper-backend", "rustls", "http2"] }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -76,10 +76,13 @@ nix = { version = "0.31.3", default-features = false, features = ["signal", "pro
 # `skyzen deploy --provider native`'s configuration of them (`src/host/linux/apply.rs`).
 [target.'cfg(target_os = "linux")'.dependencies]
 # NIC features (`tls-hw-*-offload`) and ring parameters (`tcp-data-split`) over ethtool's generic
-# netlink family, read and written, on the CLI's tokio runtime; `futures-util` reads its reply
-# streams. ethtool 0.4.0 writes only pause and channel settings; the branch adds the feature and
-# ring set requests a deployment needs, proposed upstream.
-ethtool = { git = "https://github.com/lexoliu/ethtool", branch = "feature-ring-set", default-features = false, features = ["tokio_socket"] }
+# netlink family on the CLI's tokio runtime. `ethtool` 0.4.0 reads features and rings and opens
+# the generic netlink connection; `netlink-packet-core` and `netlink-packet-generic` (already
+# pulled in by `ethtool`) encode and decode `ETHTOOL_MSG_FEATURES_SET` and `ETHTOOL_MSG_RINGS_SET`
+# directly (`src/host/ethtool_set.rs`), and `futures-util` reads the reply streams.
+ethtool = { version = "0.4.0", default-features = false, features = ["tokio_socket"] }
+netlink-packet-core = { version = "0.9", default-features = false }
+netlink-packet-generic = { version = "0.5", default-features = false }
 futures-util = { version = "0.3.31", default-features = false }
 # The steering decision, and whether an io_uring accepts a NAPI registration, each read exactly as
 # the runtime reads it.
@@ -90,6 +93,12 @@ nix = { version = "0.31.3", default-features = false, features = ["resource", "s
 
 [dev-dependencies]
 tempfile = "3"
+
+# Wire-format unit tests for `src/host/ethtool_set.rs` run on non-Linux hosts too, without
+# linking netlink packet crates into non-Linux release binaries.
+[target.'cfg(not(target_os = "linux"))'.dev-dependencies]
+netlink-packet-core = { version = "0.9", default-features = false }
+netlink-packet-generic = { version = "0.5", default-features = false }
 
 [lints]
 workspace = true
