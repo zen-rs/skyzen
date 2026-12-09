@@ -653,7 +653,7 @@ pub async fn set_data_split(nic: &str, enable: bool) -> Result<()> {
             .await
             .context("sending ETHTOOL_MSG_RINGS_SET failed")?);
 
-        while let Some(response) = responses.next().await {
+        if let Some(response) = responses.next().await {
             let response =
                 anyhow::Context::context(response, "decoding ETHTOOL_MSG_RINGS_SET reply failed")?;
             let (header, payload) = response.into_parts();
