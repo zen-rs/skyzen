@@ -18,10 +18,10 @@ skyzen-s3 = { path = "s3", version = "0.4.1" }
 # Track compio 0.20.0-beta.2 until compio 0.20.0 stable releases with Extra::buffer_more
 # (zen-rs/skyzen#289, zen-rs/http-kit#196).
 compio = { version = "0.20.0-beta.2", default-features = false }
-http-kit = "0.8.3"
-http-kit-io = { version = "0.7.0", default-features = false }
-http-kit-h1 = { version = "0.6.3", default-features = false }
-http-kit-h2 = { version = "0.1.0", default-features = false }
+http-kit = "0.9.0"
+http-kit-io = { version = "0.9.0", default-features = false }
+http-kit-h1 = { version = "0.9.0", default-features = false }
+http-kit-h2 = { version = "0.9.0", default-features = false }
 executor-core = { version = "0.7.3", default-features = false, features = ["std", "async-executor"] }
 skyzen-hyper = { path = "hyper", version = "0.4.0" }
 skyzen-h1 = { path = "h1", version = "0.2.0" }
@@ -190,19 +190,19 @@ skyzen-lambda = { workspace = true, optional = true }
 # TLS termination (`server-tls` feature): rustls driven straight over the owned-buffer streams by
 # `http-kit-tls`. The `aws_lc_rs` provider matches the AWS SDK's TLS stack, so the workspace
 # resolves one crypto backend; the certificate/key pair is loaded with rustls's own PEM support.
-http-kit-tls = { version = "0.4.3", default-features = false, optional = true }
+http-kit-tls = { version = "0.9.0", default-features = false, optional = true }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"], optional = true }
 # The reverse proxy's upstream client (`proxy`): zenwave's native backend, HTTP/1.1 on
 # `http-kit-h1` and HTTP/2 on `http-kit-h2` over the same `http-kit-io` sockets the server runs on,
 # with a connection pool on each serving thread. zenwave refuses to build without a default backend;
 # `native-compio` is the one whose runtime this crate already links, though the proxy only ever
 # starts pools on the serving thread's own runtime.
-zenwave = { version = "0.13.0", default-features = false, features = ["native-compio", "native-http2"], optional = true }
+zenwave = { version = "0.14.0", default-features = false, features = ["native-compio", "native-http2"], optional = true }
 # HTTP/3 (`http3` feature): quiche over the same compio threads. quiche builds BoringSSL from
 # source, so only a build that asks for HTTP/3 pays for it; `fs` lets a file-region body (static
 # files) go out over a QUIC stream. A QUIC writer offers no pipe, so a proxied body reaches it as
 # data frames and `pipe` is not needed.
-http-kit-h3 = { version = "0.6.3", default-features = false, features = ["quiche", "fs"], optional = true }
+http-kit-h3 = { version = "0.9.0", default-features = false, features = ["quiche", "fs"], optional = true }
 
 # Kernel TLS on Linux: after the handshake the kernel seals and opens the records, so file-region
 # bodies go out through sendfile/splice, and the proxy splices bodies and tunnels between the
@@ -213,8 +213,8 @@ http-kit-h3 = { version = "0.6.3", default-features = false, features = ["quiche
 # registration its `busy-poll`, both of which `skyzen doctor` reads too.
 libc = "0.2"
 skyzen-core = { workspace = true, features = ["steering", "busy-poll"] }
-http-kit-tls = { version = "0.4.3", default-features = false, features = ["kernel"], optional = true }
-zenwave = { version = "0.13.0", default-features = false, features = ["native-compio", "native-http2", "native-kernel-tls"], optional = true }
+http-kit-tls = { version = "0.9.0", default-features = false, features = ["kernel"], optional = true }
+zenwave = { version = "0.14.0", default-features = false, features = ["native-compio", "native-http2", "native-kernel-tls"], optional = true }
 # Opt-in Linux `IPPROTO_MPTCP` listening sockets (`--mptcp` / `SKYZEN_MPTCP`).
 zenpath = { version = "0.1.0", default-features = false }
 
@@ -276,7 +276,7 @@ js-sys = "0.3.87"
 wasm-streams = "0.5"
 serde-wasm-bindgen = "0.6"
 web-sys = { version = "0.3.87", features = ["Request", "RequestInit", "Response", "ResponseInit", "Headers", "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamDefaultController", "WebSocket", "Crypto", "SubtleCrypto", "CryptoKey"] }
-zenwave = { version = "0.13.0", default-features = false, optional = true }
+zenwave = { version = "0.14.0", default-features = false, optional = true }
 
 # `serde_html_form` rather than `serde_urlencoded`: it deserializes repeated keys
 # (`tags=a&tags=b`) into `Vec<_>`, which the query and form extractors both need.
